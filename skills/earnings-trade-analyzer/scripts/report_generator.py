@@ -40,18 +40,23 @@ def _generate_summary(results: list[dict]) -> dict:
         "grade_b": 0,
         "grade_c": 0,
         "grade_d": 0,
+        "grade_unknown": 0,
     }
 
     for r in results:
-        grade = r.get("grade", "D")
+        grade = r.get("grade")
         if grade == "A":
             summary["grade_a"] += 1
         elif grade == "B":
             summary["grade_b"] += 1
         elif grade == "C":
             summary["grade_c"] += 1
-        else:
+        elif grade == "D":
             summary["grade_d"] += 1
+        else:
+            # Missing/malformed grade signals an upstream scoring failure —
+            # surface it separately instead of silently counting it as D.
+            summary["grade_unknown"] += 1
 
     return summary
 
@@ -99,6 +104,7 @@ def generate_json_report(
                 "current_price": r.get("current_price"),
                 "market_cap": r.get("market_cap"),
                 "sector": r.get("sector"),
+                "excluded_components": r.get("excluded_components", []),
                 "components": r.get("components", {}),
             }
             for r in results
@@ -163,6 +169,8 @@ def generate_markdown_report(
     lines.append(f"| B (70-84) | {summary['grade_b']} |")
     lines.append(f"| C (55-69) | {summary['grade_c']} |")
     lines.append(f"| D (<55) | {summary['grade_d']} |")
+    if summary.get("grade_unknown"):
+        lines.append(f"| Unknown (scoring failure) | {summary['grade_unknown']} |")
     lines.append(f"| **Total** | **{summary['total']}** |")
     lines.append("")
 
@@ -178,7 +186,7 @@ def generate_markdown_report(
 
     for i, r in enumerate(results, 1):
         symbol = r.get("symbol", "???")
-        grade = r.get("grade", "D")
+        grade = r.get("grade") or "?"
         # `or 0` also coerces an explicit None (e.g. an upstream component that
         # failed to compute) so the numeric format specs below never blow up.
         score = r.get("composite_score", 0) or 0

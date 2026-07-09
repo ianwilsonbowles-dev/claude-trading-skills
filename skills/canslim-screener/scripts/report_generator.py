@@ -10,7 +10,7 @@ Outputs:
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 def generate_json_report(results: list[dict], metadata: dict, output_file: str):
@@ -121,7 +121,9 @@ def generate_markdown_report(results: list[dict], metadata: dict, output_file: s
     lines.append("")
     lines.append("## Summary Statistics")
     summary = generate_summary_stats(results)
-    lines.append(f"- **Total Stocks Screened:** {summary['total_stocks']}")
+    # Note: summary counts only the stocks in this (top-N) report, not the full
+    # screened universe - that count is metadata['candidates_analyzed'] above.
+    lines.append(f"- **Stocks in This Report:** {summary['total_stocks']}")
     lines.append(f"- **Exceptional (90+):** {summary['exceptional']} stocks")
     lines.append(f"- **Strong (80-89):** {summary['strong']} stocks")
     lines.append(f"- **Above Average (70-79):** {summary['above_average']} stocks")
@@ -302,7 +304,7 @@ def format_stock_entry(rank: int, stock: dict) -> list[str]:
             rs_str = (
                 f" | RS: {l_rs_rank} ({l_rs_rating})"
                 if isinstance(l_rs_rank, (int, float)) and l_rs_rating
-                else ""
+                else " | RS: N/A"
             )
             lines.append(
                 f"| 🅻 Leadership | {l_score}/100 | 3m/6m/12m: {stock_str}{rel_str}{rs_str} |"
@@ -322,7 +324,7 @@ def format_stock_entry(rank: int, stock: dict) -> list[str]:
             rs_str = (
                 f" | RS: {l_rs_rank}" + (f" ({l_rs_rating})" if l_rs_rating else "")
                 if isinstance(l_rs_rank, (int, float))
-                else ""
+                else " | RS: N/A"
             )
             lines.append(
                 f"| 🅻 Leadership | {l_score}/100 | 52wk: {stock_part} ({rel_part}){rs_str} |"
@@ -362,12 +364,31 @@ def format_stock_entry(rank: int, stock: dict) -> list[str]:
         f"**Weakest Component:** {stock['weakest_component']} ({stock['weakest_score']}/100)"
     )
 
+    # Minimum-threshold gate (Phase 3): flag stocks that rank on composite score
+    # but fail CANSLIM's own gating criteria, so they are never presented as
+    # fully qualifying candidates.
+    threshold = stock.get("threshold_check")
+    if threshold:
+        if threshold.get("passes_all"):
+            lines.append("")
+            lines.append("**Threshold Check:** ✅ PASS (all minimum thresholds met)")
+        else:
+            failed = ", ".join(threshold.get("failed_components", [])) or "unknown"
+            recommendation = threshold.get("recommendation", "N/A")
+            lines.append("")
+            lines.append(
+                f"**Threshold Check:** ❌ FAIL (below minimum: {failed}; "
+                f"recommendation: {recommendation})"
+            )
+
     # Warnings
     warnings = []
     if c_details.get("quality_warning"):
         warnings.append(f"⚠️ {c_details['quality_warning']}")
     if a_details.get("quality_warning"):
         warnings.append(f"⚠️ {a_details['quality_warning']}")
+    if n_details.get("quality_warning"):
+        warnings.append(f"⚠️ {n_details['quality_warning']}")
     if s_details.get("quality_warning"):
         warnings.append(f"⚠️ {s_details['quality_warning']}")
     if l_details.get("quality_warning"):
@@ -409,7 +430,8 @@ def generate_summary_stats(results: list[dict]) -> dict:
     Generate summary statistics for results
 
     Args:
-        results: List of analyzed stocks
+        results: List of analyzed stocks (typically the top-N report slice, so
+                 total_stocks counts stocks in the report, not the screened universe)
 
     Returns:
         Dict with summary statistics
@@ -487,7 +509,7 @@ if __name__ == "__main__":
     ]
 
     sample_metadata = {
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "phase": "1 (MVP)",
         "components_included": ["C", "A", "N", "M"],
         "candidates_analyzed": 40,

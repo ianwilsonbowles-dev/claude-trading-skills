@@ -110,7 +110,10 @@ def calculate_summary_stats(earnings: list[dict]) -> dict:
     """
     total = len(earnings)
     large_cap = sum(1 for s in earnings if s.get("marketCap", 0) >= 10_000_000_000)
-    mid_cap = total - large_cap
+    # Bucket explicitly so a sub-$2B name that slips past the upstream filter
+    # is surfaced instead of being silently counted as a mid cap.
+    small_cap = sum(1 for s in earnings if s.get("marketCap", 0) < 2_000_000_000)
+    mid_cap = total - large_cap - small_cap
 
     # Sector distribution
     sectors = defaultdict(int)
@@ -131,6 +134,7 @@ def calculate_summary_stats(earnings: list[dict]) -> dict:
         "total": total,
         "large_cap": large_cap,
         "mid_cap": mid_cap,
+        "small_cap": small_cap,
         "sectors": dict(sectors),
         "peak_date": peak_date,
         "peak_count": peak_count,
@@ -171,6 +175,21 @@ def format_revenue(revenue: float) -> str:
         return f"${revenue:,.0f}"
 
 
+def format_stock_market_cap(stock: dict) -> str:
+    """
+    Format a stock's market cap for display.
+
+    Recomputes the display string from the numeric `marketCap` field that is
+    used for sorting/bucketing (so the two can never disagree), falling back
+    to the upstream `marketCapFormatted` string only when the numeric value
+    is missing.
+    """
+    mcap_val = stock.get("marketCap")
+    if isinstance(mcap_val, (int, float)) and mcap_val > 0:
+        return format_revenue(mcap_val)
+    return stock.get("marketCapFormatted", "N/A")
+
+
 def generate_report(earnings: list[dict]) -> str:
     """
     Generate markdown earnings calendar report
@@ -203,6 +222,15 @@ def generate_report(earnings: list[dict]) -> str:
     # Peak day label (may be absent if no records had a usable date)
     peak_day = get_day_name(stats["peak_date"]).split(",")[0] if stats["peak_date"] else "N/A"
 
+    # Surface any name below the documented $2B floor instead of silently
+    # counting it as a mid cap.
+    below_floor_note = (
+        f"- **⚠️ Below $2B floor**: {stats['small_cap']} "
+        "(should have been excluded by the upstream filter)\n"
+        if stats.get("small_cap")
+        else ""
+    )
+
     # Generate report
     report = f"""# Upcoming Earnings Calendar - Week of {date_range}
 
@@ -218,7 +246,7 @@ def generate_report(earnings: list[dict]) -> str:
 - **Total Companies Reporting**: {stats["total"]}
 - **Mega/Large Cap (>$10B)**: {stats["large_cap"]}
 - **Mid Cap ($2B-$10B)**: {stats["mid_cap"]}
-- **Peak Day**: {peak_day} ({stats["peak_count"]} companies)
+{below_floor_note}- **Peak Day**: {peak_day} ({stats["peak_count"]} companies)
 
 ---
 
@@ -254,15 +282,17 @@ def generate_report(earnings: list[dict]) -> str:
 
                 for stock in display_stocks:
                     ticker = stock.get("symbol", "N/A")
-                    company = (stock.get("companyName") or "N/A")[:35]
-                    mcap = stock.get("marketCapFormatted", "N/A")
-                    sector = (stock.get("sector") or "N/A")[:18]
+                    # Escape "|" so a company/sector name cannot break the
+                    # markdown table layout.
+                    company = (stock.get("companyName") or "N/A")[:35].replace("|", "/")
+                    mcap = format_stock_market_cap(stock)
+                    sector = (stock.get("sector") or "N/A")[:18].replace("|", "/")
 
                     eps = stock.get("epsEstimated")
                     eps_str = f"${eps:.2f}" if eps is not None else "N/A"
 
                     rev = stock.get("revenueEstimated")
-                    rev_str = format_revenue(rev) if rev else "N/A"
+                    rev_str = format_revenue(rev) if rev is not None else "N/A"
 
                     report += (
                         f"| {ticker} | {company} | {mcap} | {sector} | {eps_str} | {rev_str} |\n"
@@ -281,7 +311,7 @@ def generate_report(earnings: list[dict]) -> str:
         date_str = datetime.strptime(stock["date"], "%Y-%m-%d").strftime("%a")
         company = stock.get("companyName", stock.get("symbol"))
         ticker = stock.get("symbol", "N/A")
-        mcap = stock.get("marketCapFormatted", "N/A")
+        mcap = format_stock_market_cap(stock)
         timing = stock.get("timing", "TAS")
         report += f"{i}. {company} ({ticker}) - {mcap} - {date_str} {timing}\n"
 

@@ -15,6 +15,10 @@ from typing import Any
 
 import yaml
 
+# Hard cap for the optional external LLM hints command so a hung provider
+# cannot stall an automated detection run indefinitely.
+LLM_HINTS_TIMEOUT_SECONDS = 120
+
 REQUIRED_OHLCV_COLUMNS = {
     "symbol",
     "timestamp",
@@ -561,12 +565,18 @@ def generate_llm_hints(
     if not command_parts:
         raise AutoDetectError("--llm-ideas-cmd is empty")
 
-    result = subprocess.run(
-        command_parts,
-        input=json.dumps(payload),
-        text=True,
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            command_parts,
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=LLM_HINTS_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AutoDetectError(
+            f"LLM ideas command timed out after {LLM_HINTS_TIMEOUT_SECONDS}s: {llm_command}"
+        ) from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise AutoDetectError(f"LLM ideas command failed: {detail}")
@@ -665,10 +675,26 @@ def compute_features(
     frame["atr14"] = group["tr"].transform(lambda s: s.rolling(14, min_periods=14).mean())
     frame["atr_pct"] = frame["atr14"] / frame["close"]
 
+    # Clean inf values (zero vol_avg20/close divisions) BEFORE the rolling
+    # z-score baseline so one bad tick cannot poison ~60 days of z-scores.
+    frame = frame.replace([np.inf, -np.inf], np.nan)
+    group = frame.groupby("symbol", sort=False)
+
     for metric in ("ret_1d", "rel_volume", "gap", "atr_pct"):
-        rolling_mean = group[metric].transform(lambda s: s.rolling(60, min_periods=30).mean())
-        rolling_std = group[metric].transform(lambda s: s.rolling(60, min_periods=30).std(ddof=0))
-        frame[f"{metric}_z"] = (frame[metric] - rolling_mean) / rolling_std.replace(0, np.nan)
+        # Robust z (median + 1.4826*MAD) against a trailing window that
+        # excludes today's observation, so an extreme day is measured against
+        # its baseline instead of dampening its own anomaly score.
+        rolling_median = group[metric].transform(
+            lambda s: s.shift(1).rolling(60, min_periods=30).median()
+        )
+        rolling_mad = group[metric].transform(
+            lambda s: s.shift(1)
+            .rolling(60, min_periods=30)
+            .apply(lambda w: np.nanmedian(np.abs(w - np.nanmedian(w))), raw=True)
+        )
+        frame[f"{metric}_z"] = (frame[metric] - rolling_median) / (
+            1.4826 * rolling_mad
+        ).replace(0, np.nan)
 
     frame = frame.replace([np.inf, -np.inf], np.nan)
 
@@ -1236,6 +1262,10 @@ def scan_calendar_anomaly_candidates(
     month_end["month_num"] = month_end["month"].dt.month
 
     target_month = target_date.month
+    # Exclude the current in-progress month so today's partial return is not
+    # counted as one of its own historical samples.
+    current_period = pd.Period(target_date, freq="M")
+    month_end = month_end[month_end["month"] < current_period]
     stats = (
         month_end[month_end["month_num"] == target_month]
         .groupby("symbol")
@@ -1391,7 +1421,7 @@ def scan_futures_trigger_candidates(
     if futures_table is None:
         return [], False
 
-    pd, _ = _require_pandas()
+    pd, np = _require_pandas()
     frame = futures_table.copy()
     frame.columns = [str(col).lower() for col in frame.columns]
     required = {"symbol", "timestamp", "close"}
@@ -1403,10 +1433,16 @@ def scan_futures_trigger_candidates(
     frame["date"] = frame["timestamp"].dt.date
     frame = frame.sort_values(["symbol", "timestamp"])
     frame["ret_1d"] = frame.groupby("symbol")["close"].pct_change()
+    # Robust z (median + 1.4826*MAD) on a trailing window excluding today,
+    # matching the equity feature pipeline.
     frame["ret_z"] = frame.groupby("symbol")["ret_1d"].transform(
-        lambda s: (
-            (s - s.rolling(60, min_periods=30).mean()) / s.rolling(60, min_periods=30).std(ddof=0)
-        )
+        lambda s: (s - s.shift(1).rolling(60, min_periods=30).median())
+        / (
+            1.4826
+            * s.shift(1)
+            .rolling(60, min_periods=30)
+            .apply(lambda w: np.nanmedian(np.abs(w - np.nanmedian(w))), raw=True)
+        ).replace(0, np.nan)
     )
 
     day = frame[frame["date"] == target_date].copy()
@@ -1792,6 +1828,14 @@ def main() -> int:
         exportable_ticket_seeds.extend(news_candidates)
         if not news_available:
             skipped_modules.append("news_reaction(no_input)")
+
+        # Re-rank and cap the combined exportable list so the --top-n contract
+        # holds after panic-reversal/news-reaction candidates are appended.
+        exportable_ticket_seeds = sorted(
+            exportable_ticket_seeds,
+            key=lambda item: float(item.get("priority_score", 0.0)),
+            reverse=True,
+        )[: max(args.top_n, 0)]
 
         futures_table = read_optional_table(futures_path)
         futures_map = load_futures_map(futures_map_path)

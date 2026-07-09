@@ -245,6 +245,31 @@ def run_tests(project_root: Path, skill_dir: Path) -> tuple[str, str | None, str
     except subprocess.TimeoutExpired:
         return "timeout", uv_command_text, "pytest timeout (>180s)"
 
+    if (
+        proc.returncode != 0
+        and command_text == uv_command_text
+        and "extra" in (proc.stderr or "").lower()
+        and "dev" in (proc.stderr or "").lower()
+    ):
+        # `uv run --extra dev` fails before pytest even starts when the target
+        # project declares no `dev` extra (a tooling mismatch, not a test
+        # failure); retry without the extra.
+        no_extra_command = ["uv", "run", "pytest", *test_targets, "-q"]
+        no_extra_text = " ".join(no_extra_command)
+        try:
+            proc = subprocess.run(
+                no_extra_command,
+                cwd=project_root,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+                env=env,
+            )
+            command_text = no_extra_text
+        except subprocess.TimeoutExpired:
+            return "timeout", no_extra_text, "pytest timeout (>180s)"
+
     output = f"{proc.stdout}\n{proc.stderr}".strip()
     if proc.returncode == 0:
         return "passed", command_text, output
@@ -268,7 +293,11 @@ def load_llm_review(llm_review_json: str | None, project_root: Path) -> dict | N
     if not path.exists():
         raise ValueError(f"LLM review JSON not found: {llm_review_json}")
 
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Cannot read LLM review JSON {llm_review_json}: {exc}") from exc
+    data = json.loads(raw_text)
     score = data.get("score")
     if not isinstance(score, (int, float)):
         raise ValueError("LLM review JSON must include numeric `score`.")
@@ -568,8 +597,10 @@ def score_skill(
             )
 
         output_dir_values = collect_output_dir_values(bash_blocks)
+        # Match "scripts" as a path segment so safe names like `myscripts/`
+        # or `test_scripts/` are not false-flagged.
         unsafe_output_dir = any(
-            "/scripts" in value or value.endswith("scripts") for value in output_dir_values
+            "scripts" in Path(value).parts for value in output_dir_values
         )
         if output_dir_values and not unsafe_output_dir:
             exec_score += 5
@@ -666,8 +697,9 @@ def score_skill(
                 )
             )
 
-    # PII / hardcoded path check (no score impact, finding only)
-    pii_pattern = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+    # PII / hardcoded path check (no score impact, finding only).
+    # Cover both macOS (/Users/<user>/) and Linux (/home/<user>/) homes.
+    pii_pattern = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+/")
     all_skill_files: list[tuple[str, list[str]]] = [(rel_skill_file, lines)]
     for subdir_name in ("scripts", "references"):
         subdir = skill_dir / subdir_name
@@ -971,7 +1003,9 @@ def main() -> int:
     args = parse_args()
     project_root = Path(args.project_root).resolve()
     skills = discover_skills(project_root)
-    if not skills:
+    # With --skill, an explicit name/path can still be resolved by pick_skill
+    # even when the target project has no skills/*/SKILL.md inventory.
+    if not skills and not args.skill:
         print("No skills found at skills/*/SKILL.md", file=sys.stderr)
         return 1
 

@@ -25,6 +25,8 @@ Interpretation Bands:
 - <40: Weak (fails CANSLIM criteria)
 """
 
+import warnings
+
 # Phase 1 MVP component weights (renormalized from original CANSLIM)
 WEIGHTS_PHASE1 = {
     "C": 0.27,  # Current Earnings (original 15%, renormalized to 27%)
@@ -79,7 +81,7 @@ def calculate_composite_score(
     Example:
         >>> result = calculate_composite_score(c_score=95, a_score=90, n_score=88, m_score=100)
         >>> print(f"{result['composite_score']:.1f} - {result['rating']}")
-        91.2 - Exceptional+
+        91.8 - Exceptional+
     """
     # Calculate weighted composite
     composite = (
@@ -248,7 +250,7 @@ def calculate_composite_score_phase2(
         ...     c_score=95, a_score=90, n_score=88, s_score=85, i_score=92, m_score=100
         ... )
         >>> print(f"{result['composite_score']:.1f} - {result['rating']}")
-        91.0 - Exceptional+
+        90.5 - Exceptional+
     """
     # Calculate weighted composite
     composite = (
@@ -391,7 +393,7 @@ def calculate_composite_score_phase3(
         ...     l_score=92, i_score=80, m_score=100
         ... )
         >>> print(f"{result['composite_score']:.1f} - {result['rating']}")
-        89.7 - Exceptional
+        89.6 - Exceptional
     """
     # Calculate weighted composite using FULL CANSLIM weights
     composite = (
@@ -527,7 +529,14 @@ def check_minimum_thresholds_phase3(
 
 def compare_to_full_canslim(phase1_score: float) -> dict:
     """
-    Estimate what Phase 1 MVP score would be with full 7-component CANSLIM
+    DEPRECATED: Estimate what Phase 1 MVP score would be with full 7-component CANSLIM
+
+    .. deprecated::
+        This is a hard-coded bucketed guess derived from the Phase 1 (C/A/N/M)
+        score alone - it uses NO real S, L, or I data. Now that
+        calculate_composite_score_phase2/phase3 compute the real composite from
+        actual S/L/I component scores, use those instead. Do not present this
+        estimate as if it were derived from real institutional/leadership data.
 
     Phase 1 (4 components) represents 55% of full CANSLIM methodology.
     This function estimates the equivalent full CANSLIM score.
@@ -541,6 +550,13 @@ def compare_to_full_canslim(phase1_score: float) -> dict:
             - equivalent_rating: Rating on full CANSLIM scale
             - note: Explanation of estimation
     """
+    warnings.warn(
+        "compare_to_full_canslim() is deprecated: it fabricates a full-CANSLIM "
+        "estimate from the Phase 1 score without real S/L/I data. Use "
+        "calculate_composite_score_phase3() with actual component scores instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     # Phase 1 score 80+ typically indicates exceptional fundamentals
     # In full CANSLIM, this would likely score 140-160+ (top tier)
     if phase1_score >= 90:

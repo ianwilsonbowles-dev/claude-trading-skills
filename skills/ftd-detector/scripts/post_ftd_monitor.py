@@ -29,6 +29,7 @@ def count_post_ftd_distribution(history: list[dict], ftd_idx: int) -> dict:
         return {
             "distribution_count": 0,
             "days_monitored": 0,
+            "skipped_days": 0,
             "earliest_distribution_day": None,
             "details": [],
         }
@@ -36,16 +37,22 @@ def count_post_ftd_distribution(history: list[dict], ftd_idx: int) -> dict:
     n = len(history)
     distributions = []
     days_monitored = 0
+    skipped_days = 0
 
     for i in range(ftd_idx + 1, min(ftd_idx + 6, n)):  # Monitor up to 5 days post-FTD
-        days_monitored += 1
         curr_close = history[i].get("close", 0)
         prev_close = history[i - 1].get("close", 0)
         curr_volume = history[i].get("volume", 0)
         prev_volume = history[i - 1].get("volume", 0)
 
-        if prev_close <= 0 or prev_volume <= 0:
+        if prev_close <= 0 or prev_volume <= 0 or curr_close <= 0 or curr_volume <= 0:
+            # Missing/zero price or volume: this day is unusable, not "clean".
+            # Only count days the distribution check could actually evaluate,
+            # so a data gap can't be credited as clean post-FTD action.
+            skipped_days += 1
             continue
+
+        days_monitored += 1
 
         change_pct = (curr_close - prev_close) / prev_close * 100
 
@@ -66,6 +73,7 @@ def count_post_ftd_distribution(history: list[dict], ftd_idx: int) -> dict:
     return {
         "distribution_count": len(distributions),
         "days_monitored": days_monitored,
+        "skipped_days": skipped_days,
         "earliest_distribution_day": earliest,
         "details": distributions,
     }
@@ -82,11 +90,24 @@ def check_ftd_invalidation(history: list[dict], ftd_idx: int) -> dict:
     Returns:
         Dict with invalidated flag and details
     """
-    ftd_low = history[ftd_idx].get("low", history[ftd_idx].get("close", 0))
+    # `or` fallback (not .get default) so a falsy/None 'low' also falls
+    # through to 'close' instead of silently becoming the sentinel 0.
+    ftd_low = history[ftd_idx].get("low") or history[ftd_idx].get("close") or 0
+    if ftd_low <= 0:
+        # Malformed FTD-day record: with ftd_low=0 no realistic close could
+        # ever trigger invalidation, so report insufficient data explicitly.
+        return {
+            "invalidated": False,
+            "insufficient_data": True,
+            "ftd_low": None,
+            "reason": "FTD day record has no usable low/close; invalidation check skipped",
+        }
     n = len(history)
 
     for i in range(ftd_idx + 1, n):
         curr_close = history[i].get("close", 0)
+        if curr_close <= 0:
+            continue  # malformed bar: don't let a missing close fake an invalidation
         if curr_close < ftd_low:
             return {
                 "invalidated": True,
@@ -269,14 +290,22 @@ def calculate_ftd_quality_score(market_state: dict) -> dict:
     post_ftd = market_state.get("post_ftd_distribution", {})
     dist_count = post_ftd.get("distribution_count", 0)
     days_monitored = post_ftd.get("days_monitored", 0)
+    skipped_days = post_ftd.get("skipped_days", 0)
     earliest_dist = post_ftd.get("earliest_distribution_day")
 
     if days_monitored == 0:
         health_adj = 0
-        breakdown["post_ftd"] = "Post-FTD data not yet available: +0"
+        if skipped_days > 0:
+            breakdown["post_ftd"] = (
+                f"Post-FTD volume data unusable ({skipped_days} days skipped): +0"
+            )
+        else:
+            breakdown["post_ftd"] = "Post-FTD data not yet available: +0"
     elif dist_count == 0:
         health_adj = 10
         breakdown["post_ftd"] = f"No post-FTD distribution ({days_monitored} days clean): +10"
+        if skipped_days > 0:
+            breakdown["post_ftd"] += f" ({skipped_days} days skipped, unusable volume)"
     elif earliest_dist is not None and earliest_dist <= 2:
         health_adj = -30
         breakdown["post_ftd"] = f"Distribution on Day {earliest_dist}: -30 (very bearish)"
@@ -333,6 +362,29 @@ def calculate_ftd_quality_score(market_state: dict) -> dict:
         signal = "Failed/Weak"
         guidance = "Stay defensive, wait for new signal."
         exposure = "0-25%"
+
+    # 6. Power Trend structure check (documented post-FTD health check #3).
+    # Surfaced as an explicit breakdown entry + guidance caveat so a
+    # high-exposure recommendation is never shown silently contradicting an
+    # unconfirmed/deteriorating 21EMA-vs-50SMA trend structure.
+    pt = market_state.get("power_trend") or {}
+    if pt:
+        if pt.get("power_trend"):
+            breakdown["power_trend"] = (
+                f"Power Trend confirmed ({pt.get('conditions_met', 3)}/3 conditions)"
+            )
+        elif pt.get("reason"):
+            breakdown["power_trend"] = f"Power Trend not evaluated: {pt['reason']}"
+        else:
+            breakdown["power_trend"] = (
+                f"Power Trend NOT confirmed ({pt.get('conditions_met', 0)}/3 conditions)"
+            )
+            if score >= 60:
+                guidance += (
+                    " Caution: Power Trend (21EMA > 50SMA structure) is not "
+                    "confirmed — treat this exposure range as a ceiling and "
+                    "scale in gradually."
+                )
 
     return {
         "total_score": score,

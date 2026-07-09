@@ -33,7 +33,8 @@ def calculate_market_direction(
     Returns:
         Dict with:
             - score: 0-100 points
-            - trend: "strong_uptrend", "uptrend", "choppy", "downtrend", "bear_market"
+            - trend: "strong_uptrend", "uptrend", "choppy", "downtrend", "bear_market",
+                     or "vix_panic" (VIX >30 overrides an otherwise non-bear trend)
             - sp500_price: Current S&P 500 level
             - sp500_ema_50: 50-day EMA (if calculated)
             - distance_from_ema_pct: Distance from 50-EMA (%)
@@ -62,8 +63,17 @@ def calculate_market_direction(
     # Calculate 50-day EMA (requires real historical bars)
     sp500_ema_50 = None
     if sp500_prices and len(sp500_prices) >= 50:
+        # Sort newest-first by date when dates are present, rather than trusting
+        # the caller's feed order (a chronological feed would otherwise silently
+        # invert the EMA weighting). Bars without dates keep their given order.
+        try:
+            ordered_prices = sorted(
+                sp500_prices, key=lambda day: day.get("date") or "", reverse=True
+            )
+        except TypeError:
+            ordered_prices = sp500_prices
         # Calculate from historical data
-        close_prices = [day.get("close") for day in sp500_prices if day.get("close")]
+        close_prices = [day.get("close") for day in ordered_prices if day.get("close")]
         if len(close_prices) >= 50:
             sp500_ema_50 = calculate_ema(close_prices, period=50)
 
@@ -104,7 +114,16 @@ def calculate_market_direction(
     score = score_market_direction(trend, vix_level)
 
     # Generate interpretation
-    interpretation = interpret_market_score(score, trend, distance_from_ema_pct, vix_level)
+    # VIX>30 panic override: surface it as its own state so the result doesn't
+    # pair a score-0 "Bear market" directive with an uptrend label/distance text.
+    if vix_level and vix_level > 30 and trend != "bear_market":
+        trend = "vix_panic"
+        interpretation = (
+            f"VIX panic ({vix_level:.1f} > 30) - Extreme volatility overrides trend; "
+            f"raise cash, DO NOT BUY (S&P 500 {distance_from_ema_pct:+.1f}% from 50-EMA)"
+        )
+    else:
+        interpretation = interpret_market_score(score, trend, distance_from_ema_pct, vix_level)
 
     # Warning for bear market
     warning = None
@@ -185,6 +204,8 @@ def score_market_direction(trend: str, vix_level: Optional[float]) -> int:
     if vix_level:
         if vix_level < 15:
             base_score += 10  # Low fear, bullish
+        elif vix_level < 20:
+            base_score += 10  # Calm market (documented "Uptrend + VIX <20" tier)
         elif vix_level > 30:
             base_score = 0  # Panic mode - override trend
 
@@ -246,7 +267,7 @@ if __name__ == "__main__":
     result3 = calculate_market_direction(test_sp500_3, vix_quote=test_vix_3)
     print(f"Test 3: Bear Market - Score: {result3['score']}")
     print(f"  {result3['interpretation']}")
-    if result3["warning"]:
+    if result3.get("warning"):
         print(f"  {result3['warning']}\n")
 
     print("✓ All tests completed")

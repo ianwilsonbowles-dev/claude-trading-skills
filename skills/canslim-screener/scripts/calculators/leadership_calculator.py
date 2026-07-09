@@ -38,11 +38,31 @@ When no benchmark is available, scoring falls back to the weighted absolute perf
 of the stock and a 20% penalty is applied (preserves the legacy fallback behavior).
 """
 
+from datetime import datetime
 from typing import Optional
 
 # Multi-period configuration (trading days)
 DEFAULT_PERIODS_DAYS = {"3m": 63, "6m": 126, "12m": 252}
 DEFAULT_PERIOD_WEIGHTS = {"3m": 0.40, "6m": 0.30, "12m": 0.30}
+
+
+def _parse_price_date(value) -> Optional[datetime]:
+    """Parse a bar's 'date' field into a datetime; returns None when unparseable."""
+    if isinstance(value, datetime):
+        return value
+    if value is None:
+        return None
+    text = str(value)
+    try:
+        return datetime.fromisoformat(text[:19])
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def _sort_prices_ascending(prices: list[dict]) -> list[dict]:
@@ -56,8 +76,20 @@ def _sort_prices_ascending(prices: list[dict]) -> list[dict]:
     if not prices:
         return []
 
-    # Use string sort on ISO-format dates ("YYYY-MM-DD" sorts correctly lexicographically).
-    # Entries without a "date" key keep their original relative order.
+    # Prefer real date parsing over lexicographic comparison: non-ISO formats
+    # (e.g. "3/5/2024") sort incorrectly as strings, which would silently swap
+    # start/end prices and flip the sign of computed returns.
+    keyed = [
+        (_parse_price_date(p.get("date") if isinstance(p, dict) else None), i, p)
+        for i, p in enumerate(prices)
+    ]
+    if all(parsed is not None for parsed, _i, _p in keyed):
+        keyed.sort(key=lambda item: (item[0], item[1]))
+        return [p for _parsed, _i, p in keyed]
+
+    # Fallback: string sort on ISO-format dates ("YYYY-MM-DD" sorts correctly
+    # lexicographically). Entries without a "date" key keep their original
+    # relative order.
     try:
         return sorted(prices, key=lambda p: p.get("date", ""))
     except TypeError:
@@ -294,12 +326,31 @@ def calculate_leadership(
     if sp500_historical and len(sp500_historical) >= 50:
         try:
             sorted_bench = _sort_prices_ascending(sp500_historical)
-            bench_start = sorted_bench[0].get("close", 0)
-            bench_end = sorted_bench[-1].get("close", 0)
-            if bench_start > 0:
-                legacy_benchmark_performance = ((bench_end - bench_start) / bench_start) * 100
-                legacy_relative_performance = (
-                    legacy_stock_performance - legacy_benchmark_performance
+            # Align the benchmark window to the stock's date range so both
+            # legacy returns cover the same period (a 100-day stock return
+            # diffed against a 500-day benchmark return is not a real RS).
+            stock_start_date = sorted_stock[0].get("date", "")
+            stock_end_date = sorted_stock[-1].get("date", "")
+            if stock_start_date and stock_end_date:
+                aligned_bench = [
+                    p
+                    for p in sorted_bench
+                    if stock_start_date <= p.get("date", "") <= stock_end_date
+                ]
+            else:
+                aligned_bench = sorted_bench
+            if len(aligned_bench) >= 2:
+                bench_start = aligned_bench[0].get("close", 0)
+                bench_end = aligned_bench[-1].get("close", 0)
+                if bench_start > 0:
+                    legacy_benchmark_performance = ((bench_end - bench_start) / bench_start) * 100
+                    legacy_relative_performance = (
+                        legacy_stock_performance - legacy_benchmark_performance
+                    )
+            else:
+                quality_warning = (
+                    "Benchmark data does not overlap the stock's date range - "
+                    "skipping benchmark comparison"
                 )
         except (KeyError, TypeError, ZeroDivisionError):
             quality_warning = "Benchmark performance calculation failed"
@@ -609,11 +660,12 @@ def calculate_sector_relative_strength(
             "error": "No sector data available",
         }
 
-    all_stocks = sector_stocks_performance + [stock_performance]
-    all_stocks_sorted = sorted(all_stocks, reverse=True)
-    rank = all_stocks_sorted.index(stock_performance) + 1
-    total = len(all_stocks)
-    percentile = ((total - rank) / total) * 100
+    total = len(sector_stocks_performance) + 1
+    # Rank by counting strictly-better peers - deterministic under ties, unlike
+    # list.index on a value that may not be unique in the sorted list.
+    rank = sum(1 for p in sector_stocks_performance if p > stock_performance) + 1
+    # Map best rank to 100 and worst to 0 (total is always >= 2 here).
+    percentile = ((total - rank) / (total - 1)) * 100
 
     return {
         "sector_rank": rank,

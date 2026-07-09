@@ -50,13 +50,18 @@ def _score_trend(return_pct: float) -> float:
         return 15.0
 
 
-def calculate_pre_earnings_trend(daily_prices: list[dict], earnings_date: str) -> dict:
+def calculate_pre_earnings_trend(
+    daily_prices: list[dict], earnings_date: str, timing: str = "amc"
+) -> dict:
     """
     Calculate 20-day return before earnings date.
 
     Args:
         daily_prices: list of dicts with 'date', 'close' (most-recent-first)
         earnings_date: YYYY-MM-DD string
+        timing: 'bmo', 'amc', or 'unknown'. For BMO reporters the earnings-day
+            close already includes the post-announcement reaction, so the
+            trend is measured from the prior day's close instead.
 
     Returns:
         dict with:
@@ -75,9 +80,16 @@ def calculate_pre_earnings_trend(daily_prices: list[dict], earnings_date: str) -
             "warning": f"Earnings date {earnings_date} not found in price data",
         }
 
-    # 20 trading days before earnings date
-    # In most-recent-first, 20 days before is at earnings_idx + 20
-    lookback_idx = earnings_idx + 20
+    # For BMO reporters the earnings-day close already reflects the earnings
+    # reaction; use the last close strictly before the announcement (index
+    # earnings_idx + 1 in most-recent-first order) as the trend endpoint.
+    # AMC/unknown: the earnings-day close is still pre-reaction.
+    timing_lower = timing.lower() if timing else "unknown"
+    ref_idx = earnings_idx + 1 if timing_lower == "bmo" else earnings_idx
+
+    # 20 trading days before the reference close
+    # In most-recent-first, 20 days before is at ref_idx + 20
+    lookback_idx = ref_idx + 20
 
     if lookback_idx >= len(daily_prices):
         return {
@@ -87,8 +99,16 @@ def calculate_pre_earnings_trend(daily_prices: list[dict], earnings_date: str) -
             "warning": "Insufficient data for 20-day pre-earnings trend calculation",
         }
 
-    close_at_earnings = daily_prices[earnings_idx]["close"]
-    close_20d_before = daily_prices[lookback_idx]["close"]
+    close_at_earnings = daily_prices[ref_idx].get("close")
+    close_20d_before = daily_prices[lookback_idx].get("close")
+
+    if close_at_earnings is None or close_20d_before is None:
+        return {
+            "return_20d_pct": 0.0,
+            "trend_direction": "up",
+            "score": 0.0,
+            "warning": "Missing close price for pre-earnings trend calculation",
+        }
 
     if close_20d_before == 0:
         return {

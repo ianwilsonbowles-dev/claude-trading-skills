@@ -41,6 +41,15 @@ GRADE_GUIDANCE = {
     "D": "Avoid trading. Weak setup with poor risk/reward profile.",
 }
 
+# Display name -> COMPONENT_WEIGHTS key (used for excluded_components lookups)
+_COMPONENT_KEYS = {
+    "Gap Size": "gap_size",
+    "Pre-Earnings Trend": "pre_earnings_trend",
+    "Volume Trend": "volume_trend",
+    "MA200 Position": "ma200_position",
+    "MA50 Position": "ma50_position",
+}
+
 
 def calculate_composite_score(
     gap_score: float,
@@ -48,6 +57,7 @@ def calculate_composite_score(
     volume_score: float,
     ma200_score: float,
     ma50_score: float,
+    excluded_components=None,
 ) -> dict:
     """
     Calculate weighted composite score and assign grade.
@@ -58,6 +68,12 @@ def calculate_composite_score(
         volume_score: Volume trend score (0-100)
         ma200_score: MA200 position score (0-100)
         ma50_score: MA50 position score (0-100)
+        excluded_components: Optional iterable of COMPONENT_WEIGHTS keys
+            (e.g. 'ma200_position') whose data was unavailable. Excluded
+            components are dropped from the composite and the remaining
+            weights renormalized, so a missing-data score of 0 (e.g. a
+            recent IPO with <200 days of history) does not silently drag
+            the grade down as if it were real technical weakness.
 
     Returns:
         dict with:
@@ -82,7 +98,25 @@ def calculate_composite_score(
         "MA50 Position": {"score": ma50_score, "weight": COMPONENT_WEIGHTS["ma50_position"]},
     }
 
-    composite_score = sum(comp["score"] * comp["weight"] for comp in components.values())
+    excluded = {k for k in (excluded_components or ()) if k in COMPONENT_WEIGHTS}
+    included_names = [n for n in components if _COMPONENT_KEYS[n] not in excluded]
+
+    if excluded and included_names:
+        # Renormalize remaining weights over the components with real data.
+        included_weight = sum(components[n]["weight"] for n in included_names)
+        for name, comp in components.items():
+            comp["effective_weight"] = (
+                comp["weight"] / included_weight if name in included_names else 0.0
+            )
+    else:
+        # No exclusions (or nothing usable at all): original fixed weights.
+        included_names = list(components)
+        for comp in components.values():
+            comp["effective_weight"] = comp["weight"]
+
+    composite_score = sum(
+        comp["score"] * comp["effective_weight"] for comp in components.values()
+    )
     composite_score = round(composite_score, 1)
 
     # Determine grade
@@ -96,15 +130,15 @@ def calculate_composite_score(
 
     guidance = GRADE_GUIDANCE.get(grade, "")
 
-    # Find weakest and strongest components
-    weakest_name = min(components, key=lambda k: components[k]["score"])
-    strongest_name = max(components, key=lambda k: components[k]["score"])
+    # Find weakest and strongest components (among those with real data)
+    weakest_name = min(included_names, key=lambda k: components[k]["score"])
+    strongest_name = max(included_names, key=lambda k: components[k]["score"])
 
     component_breakdown = {
         name: {
             "score": comp["score"],
-            "weight": comp["weight"],
-            "weighted_score": round(comp["score"] * comp["weight"], 1),
+            "weight": round(comp["effective_weight"], 4),
+            "weighted_score": round(comp["score"] * comp["effective_weight"], 1),
         }
         for name, comp in components.items()
     }
@@ -119,4 +153,5 @@ def calculate_composite_score(
         "strongest_component": strongest_name,
         "strongest_score": components[strongest_name]["score"],
         "component_breakdown": component_breakdown,
+        "excluded_components": sorted(excluded),
     }

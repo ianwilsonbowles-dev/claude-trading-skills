@@ -77,6 +77,24 @@ def calculate_gap(daily_prices: list[dict], earnings_date: str, timing: str) -> 
           - score: float (0-100)
           - warning: str (optional, if data issue)
     """
+    # The prev/next index math below assumes most-recent-first ordering.
+    # Cheaply verify via the first/last dates (ISO strings compare correctly)
+    # so an ascending-order feed fails loudly instead of producing a
+    # plausible-looking gap against the wrong calendar day.
+    if len(daily_prices) >= 2:
+        first_date = daily_prices[0].get("date")
+        last_date = daily_prices[-1].get("date")
+        if first_date and last_date and first_date < last_date:
+            return {
+                "gap_pct": 0.0,
+                "gap_type": "up",
+                "base_price": 0.0,
+                "gap_price": 0.0,
+                "timing_used": timing,
+                "score": 0.0,
+                "warning": "daily_prices appears to be oldest-first; most-recent-first order required",
+            }
+
     earnings_idx = _find_index_by_date(daily_prices, earnings_date)
 
     if earnings_idx == -1:
@@ -106,8 +124,8 @@ def calculate_gap(daily_prices: list[dict], earnings_date: str, timing: str) -> 
                 "score": 0.0,
                 "warning": "No previous trading day available for BMO gap calculation",
             }
-        base_price = daily_prices[prev_idx]["close"]
-        gap_price = daily_prices[earnings_idx]["open"]
+        base_price = daily_prices[prev_idx].get("close")
+        gap_price = daily_prices[earnings_idx].get("open")
     else:
         # AMC or unknown: gap = open[next_day] / close[earnings_date] - 1
         # In most-recent-first order, next_day is at index earnings_idx - 1
@@ -122,8 +140,19 @@ def calculate_gap(daily_prices: list[dict], earnings_date: str, timing: str) -> 
                 "score": 0.0,
                 "warning": "No next trading day available for AMC gap calculation",
             }
-        base_price = daily_prices[earnings_idx]["close"]
-        gap_price = daily_prices[next_idx]["open"]
+        base_price = daily_prices[earnings_idx].get("close")
+        gap_price = daily_prices[next_idx].get("open")
+
+    if base_price is None or gap_price is None:
+        return {
+            "gap_pct": 0.0,
+            "gap_type": "up",
+            "base_price": 0.0,
+            "gap_price": 0.0,
+            "timing_used": timing_lower,
+            "score": 0.0,
+            "warning": "Missing open/close data, cannot calculate gap",
+        }
 
     if base_price == 0:
         return {
@@ -134,6 +163,17 @@ def calculate_gap(daily_prices: list[dict], earnings_date: str, timing: str) -> 
             "timing_used": timing_lower,
             "score": 0.0,
             "warning": "Base price is zero, cannot calculate gap",
+        }
+
+    if gap_price == 0:
+        return {
+            "gap_pct": 0.0,
+            "gap_type": "up",
+            "base_price": base_price,
+            "gap_price": gap_price,
+            "timing_used": timing_lower,
+            "score": 0.0,
+            "warning": "Gap price is zero, cannot calculate gap",
         }
 
     gap_pct = ((gap_price / base_price) - 1.0) * 100.0

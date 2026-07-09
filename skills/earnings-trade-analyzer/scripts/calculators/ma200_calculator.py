@@ -14,6 +14,8 @@ Scoring (15% weight):
   distance < -5%:    15
 """
 
+import math
+
 
 def _score_ma200_distance(distance_pct: float) -> float:
     """Score the distance from MA200.
@@ -63,11 +65,44 @@ def calculate_ma200_position(daily_prices: list[dict]) -> dict:
             "warning": f"Insufficient data for MA200: {len(daily_prices)} days available, 200 required",
         }
 
-    # Calculate SMA200 from the first 200 close prices (most-recent-first)
-    closes_200 = [daily_prices[i]["close"] for i in range(200)]
+    # The slice below assumes most-recent-first ordering. Cheaply verify via
+    # the first/last dates when available (ISO strings compare correctly) so
+    # an ascending-order feed fails loudly instead of averaging the oldest bars.
+    first_date = daily_prices[0].get("date")
+    last_date = daily_prices[-1].get("date")
+    if first_date and last_date and first_date < last_date:
+        return {
+            "ma200": 0.0,
+            "distance_pct": 0.0,
+            "above_ma200": False,
+            "score": 0.0,
+            "warning": "daily_prices appears to be oldest-first; most-recent-first order required",
+        }
+
+    # Calculate SMA200 from the first 200 close prices (most-recent-first).
+    # Validate each close: a single missing/non-numeric/NaN value would
+    # otherwise poison the average (NaN silently falls through to score 15).
+    try:
+        closes_200 = [float(daily_prices[i]["close"]) for i in range(200)]
+    except (KeyError, TypeError, ValueError):
+        return {
+            "ma200": 0.0,
+            "distance_pct": 0.0,
+            "above_ma200": False,
+            "score": 0.0,
+            "warning": "Missing or non-numeric close price in MA200 window",
+        }
+    if any(math.isnan(c) for c in closes_200):
+        return {
+            "ma200": 0.0,
+            "distance_pct": 0.0,
+            "above_ma200": False,
+            "score": 0.0,
+            "warning": "NaN close price in MA200 window",
+        }
     ma200 = sum(closes_200) / 200.0
 
-    current_price = daily_prices[0]["close"]
+    current_price = closes_200[0]
 
     if ma200 == 0:
         return {

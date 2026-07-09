@@ -70,7 +70,19 @@ class FinvizStockClient:
             self.last_request_time = time.time()
 
             if response.status_code == 200:
-                return self._parse_finviz_page(response.text)
+                data = self._parse_finviz_page(response.text)
+                if not data:
+                    # HTTP fetch succeeded but nothing was extracted: almost
+                    # certainly Finviz markup drift (e.g. renamed snapshot-table2
+                    # class), not a network problem. Surface it distinctly so
+                    # debugging isn't misdirected toward rate limits.
+                    print(
+                        f"WARNING: Finviz returned HTTP 200 for {symbol} but no data "
+                        "was parsed - page structure may have changed",
+                        file=sys.stderr,
+                    )
+                    return None
+                return data
             else:
                 print(
                     f"WARNING: Finviz request failed with status {response.status_code} for {symbol}",
@@ -133,7 +145,9 @@ class FinvizStockClient:
             >>> print(f"Inst Own: {data['inst_own_pct']}%")
             Inst Own: 60.5%
         """
-        # Check cache first
+        # Check cache first (normalize symbol so "aapl"/"AAPL" share one entry
+        # and one rate-limited request)
+        symbol = symbol.strip().upper()
         cache_key = f"finviz_inst_{symbol}"
         if cache_key in self.cache:
             return self.cache[cache_key]
@@ -142,13 +156,14 @@ class FinvizStockClient:
         stock_data = self._rate_limited_fetch(symbol)
 
         if not stock_data:
-            result = {
+            # Do NOT cache failures: a transient network blip must not
+            # permanently poison this symbol's institutional data for the life
+            # of the client (matches get_stock_data's retry semantics).
+            return {
                 "inst_own_pct": None,
                 "inst_trans_pct": None,
                 "error": f"Failed to fetch data from Finviz for {symbol}",
             }
-            self.cache[cache_key] = result
-            return result
 
         # Extract institutional data
         # Finviz returns strings like "60.50%" or "-" if unavailable
@@ -195,6 +210,7 @@ class FinvizStockClient:
         Returns:
             Dict with all Finviz data fields, or None if unavailable
         """
+        symbol = symbol.strip().upper()
         cache_key = f"finviz_full_{symbol}"
         if cache_key in self.cache:
             return self.cache[cache_key]

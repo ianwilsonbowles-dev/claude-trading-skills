@@ -18,6 +18,7 @@ import json
 import sys
 import urllib.request
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from typing import Optional
 
 # --- Constants ---
@@ -105,11 +106,13 @@ class AnalysisResult:
     uptrend_ratio: float
     uptrend_color: str
     uptrend_class: str
-    uptrend_ma10: float
-    uptrend_slope: float
+    uptrend_ma10: Optional[float]
+    uptrend_slope: Optional[float]
     uptrend_trend: str
     # Sectors
     sectors: list
+    # True only on the day the 8MA newly crosses below the 200MA
+    dead_cross_new: bool = False
 
 
 # --- Classification helpers ---
@@ -140,6 +143,17 @@ def is_dead_cross(breadth_8ma: float, breadth_200ma: float) -> bool:
     return breadth_8ma < breadth_200ma
 
 
+def breadth_trend_label(trend: Optional[str]) -> str:
+    """Decode numeric trend codes (-1/0/1) to labels; pass word labels through."""
+    if trend is None:
+        return "UNKNOWN"
+    t = trend.strip()
+    mapping = {"1": "UPTREND", "-1": "DOWNTREND", "0": "NEUTRAL"}
+    if t in mapping:
+        return mapping[t]
+    return t or "UNKNOWN"
+
+
 def uptrend_color(trend: Optional[str]) -> str:
     """Convert trend string to color: up/1 -> GREEN, down/-1 -> RED."""
     if trend is None:
@@ -168,6 +182,7 @@ def fetch_breadth_data(url: str = BREADTH_CSV_URL) -> list:
     """Fetch market breadth CSV data."""
     rows = fetch_csv(url)
     results = []
+    skipped = 0
     for row in rows:
         try:
             results.append(
@@ -186,7 +201,10 @@ def fetch_breadth_data(url: str = BREADTH_CSV_URL) -> list:
                 )
             )
         except (ValueError, KeyError):
+            skipped += 1
             continue
+    if skipped:
+        print(f"Warning: skipped {skipped} malformed row(s) in breadth CSV", file=sys.stderr)
     return results
 
 
@@ -194,8 +212,11 @@ def fetch_uptrend_data(url: str = UPTREND_CSV_URL, worksheet: str = "all") -> li
     """Fetch uptrend ratio CSV data, filtered by worksheet."""
     rows = fetch_csv(url)
     results = []
+    skipped = 0
+    seen_worksheets = set()
     for row in rows:
         ws = row.get("worksheet", "").strip().lower()
+        seen_worksheets.add(ws)
         if ws != worksheet.lower():
             continue
         try:
@@ -209,7 +230,15 @@ def fetch_uptrend_data(url: str = UPTREND_CSV_URL, worksheet: str = "all") -> li
                 )
             )
         except (ValueError, KeyError):
+            skipped += 1
             continue
+    if skipped:
+        print(f"Warning: skipped {skipped} malformed row(s) in uptrend CSV", file=sys.stderr)
+    if rows and not results:
+        raise ValueError(
+            f"No uptrend rows matched worksheet '{worksheet}' "
+            f"(worksheets present in CSV: {sorted(seen_worksheets)})"
+        )
     return results
 
 
@@ -217,6 +246,7 @@ def fetch_sector_data(url: str = SECTOR_CSV_URL) -> list:
     """Fetch sector summary CSV data."""
     rows = fetch_csv(url)
     results = []
+    skipped = 0
     for row in rows:
         try:
             results.append(
@@ -230,7 +260,10 @@ def fetch_sector_data(url: str = SECTOR_CSV_URL) -> list:
                 )
             )
         except (ValueError, KeyError):
+            skipped += 1
             continue
+    if skipped:
+        print(f"Warning: skipped {skipped} malformed row(s) in sector CSV", file=sys.stderr)
     return results
 
 
@@ -278,12 +311,24 @@ def analyze(
         raise ValueError(f"Missing uptrend ratio for {latest_uptrend.date}")
     ratio_pct = ratio * 100.0 if ratio <= 1.0 else ratio
 
+    # Keep missing ma_10/slope as None so they surface as N/A instead of a fake 0.0
     ma10 = latest_uptrend.ma_10
-    ma10_pct = (ma10 * 100.0 if ma10 <= 1.0 else ma10) if ma10 is not None else 0.0
+    ma10_pct = (ma10 * 100.0 if ma10 <= 1.0 else ma10) if ma10 is not None else None
 
-    slope = latest_uptrend.slope if latest_uptrend.slope is not None else 0.0
+    slope = latest_uptrend.slope
 
     cross_diff = b8_pct - b200_pct
+    dead_cross = is_dead_cross(b8_pct, b200_pct)
+
+    # A dead cross is only "new" on the day the 8MA actually crosses below the 200MA;
+    # otherwise it's a long-standing condition, not a fresh signal.
+    dead_cross_new = False
+    if dead_cross and len(breadth_rows) >= 2:
+        prev = breadth_rows[-2]
+        if prev.breadth_200ma is not None and prev.breadth_8ma is not None:
+            prev_200_pct = prev.breadth_200ma * 100.0 if prev.breadth_200ma <= 1.0 else prev.breadth_200ma
+            prev_8_pct = prev.breadth_8ma * 100.0 if prev.breadth_8ma <= 1.0 else prev.breadth_8ma
+            dead_cross_new = not is_dead_cross(prev_8_pct, prev_200_pct)
 
     # Sector analysis
     sectors = []
@@ -308,17 +353,18 @@ def analyze(
         breadth_200ma_class=classify_breadth_200ma(b200_pct),
         breadth_8ma=round(b8_pct, 2),
         breadth_8ma_class=classify_breadth_8ma(b8_pct),
-        dead_cross=is_dead_cross(b8_pct, b200_pct),
+        dead_cross=dead_cross,
         cross_diff=round(cross_diff, 2),
-        breadth_trend=latest_breadth.trend or "UNKNOWN",
+        breadth_trend=breadth_trend_label(latest_breadth.trend),
         uptrend_date=latest_uptrend.date,
         uptrend_ratio=round(ratio_pct, 2),
         uptrend_color=uptrend_color(latest_uptrend.trend),
         uptrend_class=classify_uptrend(ratio_pct),
-        uptrend_ma10=round(ma10_pct, 2),
-        uptrend_slope=round(slope, 4),
+        uptrend_ma10=round(ma10_pct, 2) if ma10_pct is not None else None,
+        uptrend_slope=round(slope, 4) if slope is not None else None,
         uptrend_trend=latest_uptrend.trend or "UNKNOWN",
         sectors=sectors,
+        dead_cross_new=dead_cross_new,
     )
 
 
@@ -345,9 +391,12 @@ def format_human(result: AnalysisResult) -> str:
     )
 
     cross_sign = "+" if result.cross_diff >= 0 else ""
-    cross_desc = (
-        "8MA ABOVE -- NO dead cross" if not result.dead_cross else "8MA BELOW -- DEAD CROSS"
-    )
+    if not result.dead_cross:
+        cross_desc = "8MA ABOVE -- NO dead cross"
+    elif result.dead_cross_new:
+        cross_desc = "8MA BELOW -- DEAD CROSS (NEW today)"
+    else:
+        cross_desc = "8MA BELOW -- DEAD CROSS (ongoing)"
     lines.append(f"8MA vs 200MA: {cross_sign}{result.cross_diff:.2f}pt ({cross_desc})")
     lines.append(f"Trend: {result.breadth_trend.upper()}")
     lines.append("")
@@ -357,9 +406,11 @@ def format_human(result: AnalysisResult) -> str:
     lines.append(
         f"Current: {result.uptrend_ratio:.2f}% {result.uptrend_color} ({result.uptrend_class})"
     )
+    ma10_str = f"{result.uptrend_ma10:.2f}%" if result.uptrend_ma10 is not None else "N/A"
+    slope_str = f"{result.uptrend_slope:+.4f}" if result.uptrend_slope is not None else "N/A"
     lines.append(
-        f"10MA: {result.uptrend_ma10:.2f}%, "
-        f"Slope: {result.uptrend_slope:+.4f}, "
+        f"10MA: {ma10_str}, "
+        f"Slope: {slope_str}, "
         f"Trend: {result.uptrend_trend.upper()}"
     )
     lines.append("")
@@ -411,6 +462,35 @@ def format_json(result: AnalysisResult) -> str:
     return json.dumps(asdict(result), indent=2, ensure_ascii=False)
 
 
+def check_freshness(result: AnalysisResult, max_age_days: int = 5) -> list:
+    """Return warning strings for stale or out-of-sync data dates."""
+    warnings = []
+    today = datetime.now().date()
+    parsed = {}
+    for label, date_str in (("breadth", result.breadth_date), ("uptrend", result.uptrend_date)):
+        try:
+            d = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            warnings.append(
+                f"WARNING: {label} date '{date_str}' is unparseable -- cannot verify freshness"
+            )
+            continue
+        parsed[label] = d
+        age = (today - d).days
+        if age > max_age_days:
+            warnings.append(
+                f"WARNING: {label} data may be STALE -- latest row is {date_str} ({age} days old)"
+            )
+    if "breadth" in parsed and "uptrend" in parsed:
+        gap = abs((parsed["breadth"] - parsed["uptrend"]).days)
+        if gap > 1:
+            warnings.append(
+                f"WARNING: breadth ({result.breadth_date}) and uptrend ({result.uptrend_date}) "
+                f"dates are out of sync by {gap} days"
+            )
+    return warnings
+
+
 def _threshold_range(value: float, thresholds: list) -> str:
     """Return a human-readable description of the threshold range."""
     for i, (threshold, _) in enumerate(thresholds):
@@ -446,6 +526,9 @@ def main():
         sector_rows = fetch_sector_data()
 
         result = analyze(breadth_rows, uptrend_rows, sector_rows, days=args.days)
+
+        for warning in check_freshness(result):
+            print(warning, file=sys.stderr)
 
         if args.json:
             print(format_json(result))

@@ -62,6 +62,11 @@ def build_post_confirm_template(
     """
     if qty <= 0:
         raise ValueError(f"qty must be positive, got {qty}")
+    if min(worst_entry, stop_loss, take_profit) <= 0:
+        raise ValueError(
+            f"all prices must be positive, got worst_entry={worst_entry}, "
+            f"stop_loss={stop_loss}, take_profit={take_profit}"
+        )
     if (worst_entry - stop_loss) < 0.01:
         raise ValueError(
             f"stop_loss ({stop_loss}) must be >= $0.01 below worst_entry ({worst_entry})"
@@ -134,6 +139,15 @@ def _validate_order_params(
     """Shared validation for order templates."""
     if qty <= 0:
         raise ValueError(f"qty must be positive, got {qty}")
+    if min(signal_entry, worst_entry, stop_loss, take_profit) <= 0:
+        raise ValueError(
+            f"all prices must be positive, got signal_entry={signal_entry}, "
+            f"worst_entry={worst_entry}, stop_loss={stop_loss}, take_profit={take_profit}"
+        )
+    if worst_entry < signal_entry:
+        raise ValueError(
+            f"worst_entry ({worst_entry}) must be >= signal_entry ({signal_entry})"
+        )
     if (signal_entry - stop_loss) < 0.01:
         raise ValueError(
             f"stop_loss ({stop_loss}) must be >= $0.01 below signal_entry ({signal_entry})"

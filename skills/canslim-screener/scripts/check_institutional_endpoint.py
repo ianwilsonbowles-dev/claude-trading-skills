@@ -58,7 +58,15 @@ def check_institutional_endpoint():
         print()
 
         if response.status_code == 200:
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                # HTTP 200 with a non-JSON body (proxy/CDN error page, truncated
+                # response). json.JSONDecodeError subclasses ValueError; treat it
+                # like any other unusable response instead of crashing.
+                print("⚠️  RESULT: Response was not valid JSON (proxy/CDN error page?)")
+                print(f"   Body: {response.text[:200]}")
+                return False
             if isinstance(data, list) and data and data[0].get("investorsHolding"):
                 summary = data[0]
                 print("✅ RESULT: Institutional data AVAILABLE")

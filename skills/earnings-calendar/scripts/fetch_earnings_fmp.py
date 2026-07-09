@@ -3,7 +3,7 @@
 FMP Earnings Calendar Fetcher
 
 Retrieves upcoming earnings announcements from Financial Modeling Prep API,
-filters by market cap (>$2B), and outputs structured JSON data.
+filters by market cap (≥$2B), and outputs structured JSON data.
 
 Usage:
     # With environment variable
@@ -108,6 +108,8 @@ class FMPEarningsCalendar:
             Dictionary mapping symbol to profile data
         """
         profiles = {}
+        failed_symbols = []
+        consecutive_429 = 0
 
         print(f"✓ Fetching profiles for {len(symbols)} companies...", file=sys.stderr)
 
@@ -117,16 +119,40 @@ class FMPEarningsCalendar:
 
             try:
                 response = requests.get(url, params=params, timeout=30)
+
+                if response.status_code == 429:
+                    consecutive_429 += 1
+                    failed_symbols.append(symbol)
+                    if consecutive_429 >= 5:
+                        remaining = symbols[i + 1 :]
+                        failed_symbols.extend(remaining)
+                        print(
+                            "❌ ERROR: Repeated rate-limit (429) responses; aborting "
+                            f"profile fetch ({len(remaining)} symbols not attempted).",
+                            file=sys.stderr,
+                        )
+                        print("Free tier: 250 calls/day. Consider upgrading.", file=sys.stderr)
+                        break
+                    continue
+
                 response.raise_for_status()
+                consecutive_429 = 0
 
                 data = response.json()
                 if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
-                    profiles[data[0].get("symbol")] = data[0]
+                    # Key by the requested symbol (not the symbol echoed back in
+                    # the response) so later lookups using the earnings
+                    # calendar's symbol string are guaranteed to match.
+                    profiles[symbol] = data[0]
+                else:
+                    failed_symbols.append(symbol)
 
                 if (i + 1) % 50 == 0:
                     print(f"  ✓ Fetched {i + 1}/{len(symbols)} profiles", file=sys.stderr)
 
             except Exception as e:
+                consecutive_429 = 0
+                failed_symbols.append(symbol)
                 print(
                     f"  ⚠️  Warning: Failed to fetch profile for {symbol}: {str(e)}",
                     file=sys.stderr,
@@ -134,6 +160,12 @@ class FMPEarningsCalendar:
                 continue
 
         print(f"✓ Retrieved {len(profiles)} company profiles", file=sys.stderr)
+        if failed_symbols:
+            print(
+                f"⚠️  Warning: {len(failed_symbols)} profile lookups failed or were "
+                "skipped; those companies will be excluded from the calendar.",
+                file=sys.stderr,
+            )
         return profiles
 
     def filter_by_market_cap(self, earnings: list[dict], profiles: dict[str, dict]) -> list[dict]:
@@ -148,6 +180,8 @@ class FMPEarningsCalendar:
             Filtered and enriched list of earnings
         """
         filtered = []
+        missing_profile = 0
+        excluded_exchanges = set()
 
         for earning in earnings:
             symbol = earning.get("symbol")
@@ -162,10 +196,14 @@ class FMPEarningsCalendar:
                 if market_cap < self.MIN_MARKET_CAP:
                     continue
 
-                exchange = profile.get("exchange", "N/A")
+                # FMP profiles carry the long-form name in `exchange` and the
+                # short code in `exchangeShortName`; compare the short code
+                # against the US_EXCHANGES allow-list.
+                exchange = profile.get("exchangeShortName") or profile.get("exchange", "N/A")
 
                 # Filter by US exchanges if us_only is True
                 if self.us_only and exchange not in self.US_EXCHANGES:
+                    excluded_exchanges.add(exchange)
                     continue
 
                 # Enrich with profile data
@@ -176,17 +214,31 @@ class FMPEarningsCalendar:
                 earning["exchange"] = exchange
 
                 filtered.append(earning)
+            else:
+                # Profile fetch failed (or symbol unknown) -- this is a data
+                # gap, not a market-cap exclusion.
+                missing_profile += 1
 
         if self.us_only:
             print(
-                f"✓ Filtered to {len(filtered)} US mid-cap+ companies (>${self.MIN_MARKET_CAP / 1e9:.0f}B)",
+                f"✓ Filtered to {len(filtered)} US mid-cap+ companies (≥${self.MIN_MARKET_CAP / 1e9:.0f}B)",
                 file=sys.stderr,
             )
         else:
             print(
-                f"✓ Filtered to {len(filtered)} mid-cap+ companies (>${self.MIN_MARKET_CAP / 1e9:.0f}B)",
+                f"✓ Filtered to {len(filtered)} mid-cap+ companies (≥${self.MIN_MARKET_CAP / 1e9:.0f}B)",
                 file=sys.stderr,
             )
+
+        if missing_profile:
+            print(
+                f"⚠️  {missing_profile} companies excluded due to missing/failed "
+                "profile data (not market-cap filtered)",
+                file=sys.stderr,
+            )
+        if self.us_only and excluded_exchanges:
+            sample = ", ".join(sorted(excluded_exchanges)[:5])
+            print(f"  (non-US exchange values excluded: {sample})", file=sys.stderr)
 
         return filtered
 
@@ -391,6 +443,14 @@ def main():
         print("Expected format: YYYY-MM-DD", file=sys.stderr)
         sys.exit(1)
 
+    # ISO dates compare correctly as strings once format is validated
+    if start_date > end_date:
+        print(
+            f"❌ ERROR: Start date {start_date} is after end date {end_date}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     # Get API key
     api_key = get_api_key()
     if not api_key:
@@ -426,7 +486,7 @@ def main():
     filtered_earnings = client.filter_by_market_cap(earnings, profiles)
 
     if len(filtered_earnings) == 0:
-        print("⚠️  Warning: No companies with market cap >$2B found", file=sys.stderr)
+        print("⚠️  Warning: No companies with market cap ≥$2B found", file=sys.stderr)
         print(json.dumps([], indent=2))
         sys.exit(0)
 

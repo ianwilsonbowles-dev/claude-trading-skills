@@ -149,7 +149,11 @@ class FMPClient:
         self.last_call_time = 0
         self.rate_limit_reached = False
         self.retry_count = 0
-        self.max_retries = 1
+        # Allow several retries before concluding the daily quota is exhausted:
+        # FMP's free/starter tiers throw transient per-minute 429s that clear
+        # after a wait, and a single retry would otherwise permanently disable
+        # the client mid-run and silently truncate the screen.
+        self.max_retries = 3
         # Circuit breaker: track consecutive failures per endpoint URL prefix
         self._endpoint_failures: dict[str, int] = {}
         self._disabled_endpoints: set[str] = set()
@@ -186,7 +190,15 @@ class FMPClient:
 
             if response.status_code == 200:
                 self.retry_count = 0  # Reset on success
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as e:
+                    # HTTP 200 with a non-JSON body (CDN/WAF interstitial,
+                    # truncated payload). json.JSONDecodeError subclasses
+                    # ValueError; treat it as a failed fetch, not a crash.
+                    if not quiet:
+                        print(f"ERROR: Non-JSON response from {url}: {e}", file=sys.stderr)
+                    return None
 
             elif response.status_code == 429:
                 # Rate limit exceeded
@@ -197,7 +209,10 @@ class FMPClient:
                     return self._rate_limited_get(url, params, quiet=quiet)
                 else:
                     print(
-                        "ERROR: Daily API rate limit reached. Stopping analysis.", file=sys.stderr
+                        f"ERROR: Still rate limited after {self.max_retries} retries - "
+                        "assuming daily API quota exhausted. Stopping analysis; "
+                        "remaining lookups will return no data (PARTIAL run).",
+                        file=sys.stderr,
                     )
                     self.rate_limit_reached = True
                     return None
@@ -252,6 +267,24 @@ class FMPClient:
                     for q in data
                 ):
                     valid = False
+                elif not is_single:
+                    # Batch request: warn when the API silently drops symbols so
+                    # a partial batch isn't indistinguishable from "didn't qualify".
+                    requested = {
+                        s.strip().replace("-", ".") for s in symbols_str.split(",") if s.strip()
+                    }
+                    returned = {
+                        q.get("symbol", "").replace("-", ".")
+                        for q in data
+                        if isinstance(q, dict)
+                    }
+                    missing = sorted(requested - returned)
+                    if missing:
+                        print(
+                            "WARNING: Batch quote response missing symbols: "
+                            f"{', '.join(missing)}",
+                            file=sys.stderr,
+                        )
 
             if endpoint_key == "historical":
                 if not isinstance(data, dict):
@@ -498,7 +531,7 @@ class FMPClient:
             self.cache[cache_key] = result
         return result
 
-    def calculate_ema(self, prices: list[float], period: int = 50) -> float:
+    def calculate_ema(self, prices: list[float], period: int = 50) -> Optional[float]:
         """
         Calculate Exponential Moving Average
 
@@ -507,15 +540,19 @@ class FMPClient:
             period: EMA period (default 50)
 
         Returns:
-            EMA value
+            EMA value, or None when fewer than `period` prices are available.
+            Callers must treat None as "insufficient history" and exclude the
+            symbol from EMA-dependent checks rather than comparing against a
+            short-history proxy (a plain average of a partial window is not an
+            EMA and can diverge materially on trending names).
 
         Note:
             This is a helper method for market direction (M component).
             Uses standard EMA formula: EMA = Price * k + EMA_prev * (1-k)
             where k = 2 / (period + 1)
         """
-        if len(prices) < period:
-            return sum(prices) / len(prices)  # Fallback to simple average
+        if not prices or len(prices) < period:
+            return None  # Insufficient history for a meaningful EMA
 
         # Reverse to oldest-first for calculation
         prices_reversed = prices[::-1]

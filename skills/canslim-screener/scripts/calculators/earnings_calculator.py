@@ -15,6 +15,33 @@ Scoring:
 - 0 points: EPS <10% or negative
 """
 
+from datetime import datetime
+from typing import Optional
+
+
+def _extract_eps(stmt: dict) -> Optional[float]:
+    """
+    Extract EPS from a statement, trying multiple field names for compatibility.
+
+    Uses explicit None checks (not truthiness) so a legitimate $0.00 EPS is
+    treated as a valid value rather than falling through to another field.
+    """
+    for field in ("eps", "epsdiluted", "netIncomePerShare"):
+        value = stmt.get(field)
+        if value is not None:
+            return value
+    return None
+
+
+def _parse_stmt_date(value) -> Optional[datetime]:
+    """Parse a statement 'date' field to datetime; returns None if unparseable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
 
 def calculate_quarterly_growth(income_statements: list[dict]) -> dict:
     """
@@ -59,11 +86,33 @@ def calculate_quarterly_growth(income_statements: list[dict]) -> dict:
     latest = income_statements[0]
     year_ago = income_statements[4]
 
+    # Validate the YoY spacing: index 4 should be ~12 months before index 0.
+    # Ascending-ordered feeds or missing/restated quarters would otherwise
+    # silently swap or misalign the comparison, inverting the growth sign.
+    latest_date = _parse_stmt_date(latest.get("date"))
+    year_ago_date = _parse_stmt_date(year_ago.get("date"))
+    if latest_date and year_ago_date:
+        gap_days = (latest_date - year_ago_date).days
+        if not (300 <= gap_days <= 430):
+            return {
+                "score": 0,
+                "error": (
+                    f"Quarterly statements misordered or misaligned: expected ~12 months "
+                    f"between latest ({latest.get('date')}) and year-ago "
+                    f"({year_ago.get('date')}) quarters, got {gap_days} days"
+                ),
+                "latest_qtr_eps_growth": None,
+                "latest_qtr_revenue_growth": None,
+                "latest_eps": None,
+                "year_ago_eps": None,
+                "latest_revenue": None,
+                "year_ago_revenue": None,
+                "interpretation": "Quarterly data misaligned",
+            }
+
     # Extract EPS (try multiple field names for compatibility)
-    latest_eps = latest.get("eps") or latest.get("epsdiluted") or latest.get("netIncomePerShare")
-    year_ago_eps = (
-        year_ago.get("eps") or year_ago.get("epsdiluted") or year_ago.get("netIncomePerShare")
-    )
+    latest_eps = _extract_eps(latest)
+    year_ago_eps = _extract_eps(year_ago)
 
     # Extract revenue
     latest_revenue = latest.get("revenue")
@@ -111,10 +160,19 @@ def calculate_quarterly_growth(income_statements: list[dict]) -> dict:
     revenue_growth = ((latest_revenue - year_ago_revenue) / year_ago_revenue) * 100
 
     # Calculate score
-    score = score_current_earnings(eps_growth, revenue_growth)
-
-    # Generate interpretation
-    interpretation = interpret_earnings_score(score, eps_growth, revenue_growth)
+    # O'Neil's C rule requires actual positive current earnings: a narrowing
+    # loss (both quarters negative) can show a large positive eps_growth via
+    # the abs() denominator but the company is still unprofitable and must not
+    # score as explosive earnings growth.
+    if latest_eps <= 0:
+        score = 0
+        interpretation = (
+            f"Still unprofitable - Latest quarterly EPS {latest_eps:.2f} <= 0 "
+            f"(EPS {eps_growth:+.1f}%, Revenue {revenue_growth:+.1f}%)"
+        )
+    else:
+        score = score_current_earnings(eps_growth, revenue_growth)
+        interpretation = interpret_earnings_score(score, eps_growth, revenue_growth)
 
     # Quality check: flag if revenue growth significantly lags EPS growth
     quality_warning = None
@@ -247,9 +305,23 @@ def detect_earnings_acceleration(income_statements: list[dict]) -> dict:
             "interpretation": "Insufficient data for trend analysis",
         }
 
+    # Extract EPS with the same multi-field fallback as calculate_quarterly_growth.
+    # Never substitute a fabricated default (the old 0.01 denominator produced
+    # wildly inflated bogus growth when the 'eps' key was absent).
+    recent_eps = _extract_eps(income_statements[0])
+    recent_year_ago_eps = _extract_eps(income_statements[4])
+    prior_eps = _extract_eps(income_statements[1])
+    prior_year_ago_eps = _extract_eps(income_statements[5])
+
+    if None in (recent_eps, recent_year_ago_eps, prior_eps, prior_year_ago_eps):
+        return {
+            "trend": "unknown",
+            "recent_growth": None,
+            "prior_growth": None,
+            "interpretation": "EPS data missing for trend analysis",
+        }
+
     # Most recent quarter vs year-ago
-    recent_eps = income_statements[0].get("eps", 0)
-    recent_year_ago_eps = income_statements[4].get("eps", 0.01)
     recent_growth = (
         ((recent_eps - recent_year_ago_eps) / abs(recent_year_ago_eps)) * 100
         if recent_year_ago_eps
@@ -257,8 +329,6 @@ def detect_earnings_acceleration(income_statements: list[dict]) -> dict:
     )
 
     # Prior quarter vs its year-ago
-    prior_eps = income_statements[1].get("eps", 0)
-    prior_year_ago_eps = income_statements[5].get("eps", 0.01)
     prior_growth = (
         ((prior_eps - prior_year_ago_eps) / abs(prior_year_ago_eps)) * 100
         if prior_year_ago_eps

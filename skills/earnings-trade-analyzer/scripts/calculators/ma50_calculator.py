@@ -13,6 +13,8 @@ Scoring (10% weight):
   distance < -5%:   15
 """
 
+import math
+
 
 def _score_ma50_distance(distance_pct: float) -> float:
     """Score the distance from MA50.
@@ -59,11 +61,44 @@ def calculate_ma50_position(daily_prices: list[dict]) -> dict:
             "warning": f"Insufficient data for MA50: {len(daily_prices)} days available, 50 required",
         }
 
-    # Calculate SMA50 from the first 50 close prices (most-recent-first)
-    closes_50 = [daily_prices[i]["close"] for i in range(50)]
+    # The slice below assumes most-recent-first ordering. Cheaply verify via
+    # the first/last dates when available (ISO strings compare correctly) so
+    # an ascending-order feed fails loudly instead of averaging the oldest bars.
+    first_date = daily_prices[0].get("date")
+    last_date = daily_prices[-1].get("date")
+    if first_date and last_date and first_date < last_date:
+        return {
+            "ma50": 0.0,
+            "distance_pct": 0.0,
+            "above_ma50": False,
+            "score": 0.0,
+            "warning": "daily_prices appears to be oldest-first; most-recent-first order required",
+        }
+
+    # Calculate SMA50 from the first 50 close prices (most-recent-first).
+    # Validate each close: a single missing/non-numeric/NaN value would
+    # otherwise poison the average (NaN silently falls through to score 15).
+    try:
+        closes_50 = [float(daily_prices[i]["close"]) for i in range(50)]
+    except (KeyError, TypeError, ValueError):
+        return {
+            "ma50": 0.0,
+            "distance_pct": 0.0,
+            "above_ma50": False,
+            "score": 0.0,
+            "warning": "Missing or non-numeric close price in MA50 window",
+        }
+    if any(math.isnan(c) for c in closes_50):
+        return {
+            "ma50": 0.0,
+            "distance_pct": 0.0,
+            "above_ma50": False,
+            "score": 0.0,
+            "warning": "NaN close price in MA50 window",
+        }
     ma50 = sum(closes_50) / 50.0
 
-    current_price = daily_prices[0]["close"]
+    current_price = closes_50[0]
 
     if ma50 == 0:
         return {

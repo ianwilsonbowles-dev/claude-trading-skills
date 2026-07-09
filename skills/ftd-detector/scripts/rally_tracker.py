@@ -17,6 +17,7 @@ O'Neil's FTD Rules:
 - Day 4-10: FTD requires >=1.25% gain on volume > previous day
 """
 
+from datetime import date
 from enum import Enum
 from typing import Optional
 
@@ -33,6 +34,11 @@ class MarketState(Enum):
 
 # Minimum correction depth to qualify
 MIN_CORRECTION_PCT = 3.0
+# Bars searched backward from a candidate low for its "recent high".
+# NOTE: a slow, multi-month grind lower can put the true pre-decline peak
+# beyond this lookback; the swing-low dict carries high_lookback_truncated
+# so callers can see when the reported decline_pct may be understated.
+HIGH_LOOKBACK_BARS = 40
 # Minimum down days during correction
 MIN_DOWN_DAYS = 3
 # FTD window bounds (inclusive)
@@ -54,8 +60,8 @@ def _is_swing_low(history: list[dict], i: int) -> Optional[dict]:
     if low_close <= 0:
         return None
 
-    # Look back up to 40 days for a recent high
-    search_start = max(0, i - 40)
+    # Look back up to HIGH_LOOKBACK_BARS days for a recent high
+    search_start = max(0, i - HIGH_LOOKBACK_BARS)
     recent_high = 0
     recent_high_idx = search_start
     for j in range(search_start, i):
@@ -103,6 +109,9 @@ def _is_swing_low(history: list[dict], i: int) -> Optional[dict]:
         "recent_high_date": history[recent_high_idx].get("date", "N/A"),
         "decline_pct": round(decline_pct, 2),
         "down_days": down_days,
+        # True when the high search could not reach the start of the series;
+        # the true pre-decline peak may lie earlier, understating decline_pct.
+        "high_lookback_truncated": search_start > 0,
     }
 
 
@@ -201,13 +210,27 @@ def track_rally_attempt(history: list[dict], swing_low_idx: int) -> dict:
 
     # Track days from Day 1 onward
     day_count = 1
+    day1_close = history[day1_idx].get("close", 0)
+    day1_volume = history[day1_idx].get("volume", 0)
+    day1_prev_close = history[day1_idx - 1].get("close", 0)
+    day1_change_pct = (
+        (day1_close - day1_prev_close) / day1_prev_close * 100 if day1_prev_close > 0 else 0
+    )
+    # Keep the Day 1 entry schema-uniform with later days so any consumer
+    # (or a retuned FTD_DAY_START) reads real values, not fabricated defaults.
     rally_days = [
         {
             "day": 1,
             "idx": day1_idx,
             "date": history[day1_idx].get("date", "N/A"),
-            "close": history[day1_idx].get("close", 0),
-            "volume": history[day1_idx].get("volume", 0),
+            "close": day1_close,
+            "volume": day1_volume,
+            "change_pct": round(day1_change_pct, 2),
+            "volume_vs_prev": (
+                round((day1_volume / history[day1_idx - 1].get("volume", 1) - 1) * 100, 1)
+                if history[day1_idx - 1].get("volume", 0) > 0
+                else 0
+            ),
         }
     ]
 
@@ -288,6 +311,7 @@ def detect_ftd(history: list[dict], rally_data: dict) -> dict:
         "prev_day_volume": None,
         "volume_above_avg": None,
         "gain_tier": None,
+        "volume_data_missing": False,
         "_ftd_idx": None,
     }
 
@@ -310,7 +334,14 @@ def detect_ftd(history: list[dict], rally_data: dict) -> dict:
         curr_volume = day_info.get("volume", 0)
         prev_volume = history[idx - 1].get("volume", 0) if idx > 0 else 0
 
-        if prev_volume <= 0 or curr_volume <= prev_volume:
+        if curr_volume <= 0 or prev_volume <= 0:
+            # Missing/zero volume on a gain-qualifying day is a data gap,
+            # not a failed volume check — flag it so "no FTD" isn't reported
+            # silently when the real cause is a vendor outage.
+            result["volume_data_missing"] = True
+            continue
+
+        if curr_volume <= prev_volume:
             continue
 
         # FTD detected
@@ -503,6 +534,40 @@ def analyze_single_index(history: list[dict], index_name: str) -> dict:
     return result
 
 
+def _validate_chronological(history: list[dict], label: str) -> None:
+    """Verify a (reversed) history is actually in chronological order.
+
+    Every downstream function assumes oldest-first bars; if the upstream
+    feed ever returns already-chronological data, blindly reversing it
+    would silently analyze a backward series (swing lows, decline_pct and
+    FTD gain/volume checks all computed in reverse). Only ISO-formatted
+    date strings are compared — synthetic/non-ISO dates are skipped, so
+    ordering simply isn't validated for them.
+
+    Raises:
+        ValueError: if parseable dates are not in ascending order.
+    """
+    last_parsed = None
+    last_raw = None
+    for bar in history:
+        raw = bar.get("date")
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed = date.fromisoformat(raw)
+        except ValueError:
+            continue
+        if last_parsed is not None and parsed < last_parsed:
+            raise ValueError(
+                f"{label} history is mis-ordered: date {raw} follows {last_raw} "
+                "after most-recent-first reversal. Upstream feed is likely "
+                "already chronological (oldest-first) or unordered; refusing "
+                "to analyze a backward time series."
+            )
+        last_parsed = parsed
+        last_raw = raw
+
+
 def get_market_state(sp500_history: list[dict], nasdaq_history: list[dict]) -> dict:
     """
     Analyze both indices and produce a merged market state assessment.
@@ -522,6 +587,10 @@ def get_market_state(sp500_history: list[dict], nasdaq_history: list[dict]) -> d
     # Convert to chronological order (oldest first)
     sp500_chrono = list(reversed(sp500_history)) if sp500_history else []
     nasdaq_chrono = list(reversed(nasdaq_history)) if nasdaq_history else []
+
+    # Guard against a silently backward series (feed not most-recent-first)
+    _validate_chronological(sp500_chrono, "S&P 500")
+    _validate_chronological(nasdaq_chrono, "NASDAQ")
 
     sp500_analysis = analyze_single_index(sp500_chrono, "S&P 500")
     nasdaq_analysis = analyze_single_index(nasdaq_chrono, "NASDAQ")

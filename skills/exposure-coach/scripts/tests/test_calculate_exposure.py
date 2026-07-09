@@ -326,7 +326,9 @@ class TestCalculateCompositeScore:
     def test_no_inputs(self):
         scores = {k: None for k in WEIGHTS}
         composite, provided, missing = calculate_composite_score(scores)
-        assert composite == 50.0  # Default when no inputs
+        # Total data failure must not masquerade as a neutral 50 reading:
+        # floor score maps to 0% ceiling / CASH_PRIORITY downstream.
+        assert composite == 0.0
         assert len(provided) == 0
         assert len(missing) == 8
 

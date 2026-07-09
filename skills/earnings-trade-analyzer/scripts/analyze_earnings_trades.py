@@ -28,6 +28,7 @@ import argparse
 import os
 import sys
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # Add scripts directory to path for imports
 sys.path.insert(0, os.path.dirname(__file__))
@@ -67,10 +68,22 @@ def analyze_stock(daily_prices, earnings_date, timing):
         dict with component results and composite score
     """
     gap_result = calculate_gap(daily_prices, earnings_date, timing)
-    trend_result = calculate_pre_earnings_trend(daily_prices, earnings_date)
+    trend_result = calculate_pre_earnings_trend(daily_prices, earnings_date, timing)
     volume_result = calculate_volume_trend(daily_prices, earnings_date)
     ma200_result = calculate_ma200_position(daily_prices)
     ma50_result = calculate_ma50_position(daily_prices)
+
+    # Components that failed with a data warning (e.g. <200 days of history
+    # for MA200 on a recent IPO) are excluded from the composite and the
+    # remaining weights renormalized, instead of averaging in a fabricated 0.
+    component_results = {
+        "gap_size": gap_result,
+        "pre_earnings_trend": trend_result,
+        "volume_trend": volume_result,
+        "ma200_position": ma200_result,
+        "ma50_position": ma50_result,
+    }
+    excluded = [name for name, res in component_results.items() if "warning" in res]
 
     composite = calculate_composite_score(
         gap_score=gap_result["score"],
@@ -78,6 +91,7 @@ def analyze_stock(daily_prices, earnings_date, timing):
         volume_score=volume_result["score"],
         ma200_score=ma200_result["score"],
         ma50_score=ma50_result["score"],
+        excluded_components=excluded,
     )
 
     return {
@@ -167,7 +181,10 @@ def main():
     # Phase 1: Fetch earnings calendar and profiles
     print("\n--- Phase 1: Fetch Earnings Calendar ---", file=sys.stderr)
 
-    today = datetime.now()
+    # Anchor the calendar range to the trader's timezone rather than the host
+    # clock (a UTC cron box near midnight would otherwise shift the window by
+    # a calendar day and miss same-day earnings).
+    today = datetime.now(ZoneInfo("America/Chicago"))
     from_date = (today - timedelta(days=args.lookback_days)).strftime("%Y-%m-%d")
     to_date = today.strftime("%Y-%m-%d")
 
@@ -179,9 +196,16 @@ def main():
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if not earnings:
-        print("ERROR: No earnings data returned from API.", file=sys.stderr)
+    if earnings is None:
+        # Hard failure (rate limit, transport error, bad response) — distinct
+        # from a legitimately quiet calendar so a failed fetch is never
+        # presented as "no earnings today".
+        print("ERROR: Earnings calendar fetch failed (API error or rate limit).", file=sys.stderr)
         sys.exit(1)
+
+    if not earnings:
+        print("No earnings announcements found in the date range.", file=sys.stderr)
+        sys.exit(0)
 
     print(f"Raw earnings announcements: {len(earnings)}", file=sys.stderr)
 
@@ -248,6 +272,8 @@ def main():
     print("\n--- Phase 1.5: Budget Check ---", file=sys.stderr)
     remaining_calls = args.max_api_calls - client.api_calls_made
     estimated_calls = len(candidates)  # 1 historical price call per candidate
+    trimmed_for_budget = False
+    trimmed_count = 0
 
     if estimated_calls > remaining_calls:
         print(
@@ -257,6 +283,8 @@ def main():
         )
         # Trim candidates by market cap (descending) to fit budget
         candidates.sort(key=lambda x: x.get("market_cap", 0), reverse=True)
+        trimmed_count = len(candidates) - remaining_calls
+        trimmed_for_budget = True
         candidates = candidates[:remaining_calls]
         print(f"Trimmed to {len(candidates)} candidates (by market cap).", file=sys.stderr)
     else:
@@ -324,6 +352,7 @@ def main():
             "weakest_component": composite["weakest_component"],
             "strongest_component": composite["strongest_component"],
             "component_breakdown": composite["component_breakdown"],
+            "excluded_components": composite.get("excluded_components", []),
             "current_price": round(current_price, 2),
             "market_cap": candidate["market_cap"],
             "sector": candidate["sector"],
@@ -344,12 +373,13 @@ def main():
 
     print(f"\nScored {len(results)} stocks.", file=sys.stderr)
 
-    # Apply entry quality filter if requested
+    # Apply entry quality filter if requested. all_results stays the
+    # unfiltered snapshot so total_screened / grade summary / sector
+    # distribution in the report reflect the full screened universe.
     all_results = results[:]
     if args.apply_entry_filter:
         results = apply_entry_filter(results)
         print(f"After entry filter: {len(results)} stocks.", file=sys.stderr)
-        all_results = results[:]
 
     # Sort by composite score descending
     results.sort(key=lambda x: x.get("composite_score", 0), reverse=True)
@@ -371,6 +401,8 @@ def main():
         "min_market_cap": args.min_market_cap,
         "min_gap": args.min_gap,
         "entry_filter_applied": args.apply_entry_filter,
+        "trimmed_for_budget": trimmed_for_budget,
+        "trimmed_count": trimmed_count,
         "api_stats": api_stats,
     }
 
