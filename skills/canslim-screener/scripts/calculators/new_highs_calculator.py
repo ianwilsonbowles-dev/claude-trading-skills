@@ -65,8 +65,9 @@ def calculate_newness(quote: dict, historical_prices: Optional[dict] = None) -> 
     distance_from_high_pct = ((current_price / week_52_high) - 1) * 100
 
     # Detect breakout (new high on elevated volume)
+    volume_data_available = bool(current_volume and avg_volume)
     breakout_detected = False
-    if current_volume and avg_volume:
+    if volume_data_available:
         # Within 0.5% of high AND volume 40%+ above average
         if current_price >= week_52_high * 0.995 and current_volume > avg_volume * 1.4:
             breakout_detected = True
@@ -76,6 +77,10 @@ def calculate_newness(quote: dict, historical_prices: Optional[dict] = None) -> 
 
     # Generate interpretation
     interpretation = interpret_newness_score(score, distance_from_high_pct, breakout_detected)
+    if not volume_data_available:
+        # Distinguish "no breakout" from "volume data unavailable" so a data
+        # gap isn't silently read as a momentum failure.
+        interpretation += " [volume data unavailable - breakout undetectable]"
 
     return {
         "score": score,
@@ -84,9 +89,12 @@ def calculate_newness(quote: dict, historical_prices: Optional[dict] = None) -> 
         "week_52_high": week_52_high,
         "week_52_low": week_52_low,
         "breakout_detected": breakout_detected,
+        "volume_data_available": volume_data_available,
         "current_volume": current_volume,
         "avg_volume": avg_volume,
-        "volume_ratio": round(current_volume / avg_volume, 2) if avg_volume else None,
+        "volume_ratio": (
+            round(current_volume / avg_volume, 2) if current_volume and avg_volume else None
+        ),
         "interpretation": interpretation,
         "error": None,
     }

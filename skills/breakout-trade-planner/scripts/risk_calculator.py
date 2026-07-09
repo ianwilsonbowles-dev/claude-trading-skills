@@ -45,6 +45,10 @@ def derive_trade_prices(
         raise ValueError(f"pivot must be positive, got {pivot}")
     if last_contraction_low <= 0:
         raise ValueError(f"last_contraction_low must be positive, got {last_contraction_low}")
+    if last_contraction_low >= pivot:
+        raise ValueError(
+            f"last_contraction_low ({last_contraction_low}) must be below pivot ({pivot})"
+        )
     if pivot_buffer_pct > max_chase_pct:
         raise ValueError(
             f"pivot_buffer_pct ({pivot_buffer_pct}) must be <= max_chase_pct ({max_chase_pct})"
@@ -133,7 +137,16 @@ def calculate_position_size(
 
     Returns:
         Dict with shares, position_value, risk_dollars, binding_constraint.
+
+    Raises:
+        ValueError: If worst_entry is not above stop_loss (risk per share
+            would be zero or negative).
     """
+    if worst_entry <= stop_loss:
+        raise ValueError(
+            f"worst_entry ({worst_entry}) must be above stop_loss ({stop_loss})"
+        )
+
     effective_risk_pct = base_risk_pct * sizing_multiplier
     if effective_risk_pct <= 0:
         return {
@@ -183,11 +196,15 @@ def calculate_position_size(
 
     final_shares = max(0, min(candidates))
 
-    # Identify binding constraint
+    # Identify binding constraint(s). On a tie, every tied constraint is
+    # flagged in constraints_applied; the scalar binding_constraint reports
+    # the first match deterministically (max_position_pct before
+    # max_sector_pct) instead of last-write-wins.
     for c in constraints:
         if c["max_shares"] == final_shares and final_shares < risk_shares:
             c["binding"] = True
-            binding = c["type"]
+            if binding is None:
+                binding = c["type"]
 
     position_value = round(final_shares * worst_entry, 2)
     risk_dollars = round(final_shares * risk_per_share, 2)

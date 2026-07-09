@@ -138,6 +138,39 @@ class TestGenerateHtml:
         assert "AAPL" in html
         assert "duration_days" in html
 
+    def test_null_analysis_date_degrades_gracefully(self, sample_data):
+        """Key present with null value must not crash generation."""
+        sample_data["analysis_date"] = None
+        html = generate_html(sample_data)
+
+        assert "Unknown" in html
+
+    def test_missing_params_render_as_unknown(self, sample_data):
+        """Missing peak_window/min_depth must not be fabricated as defaults."""
+        del sample_data["parameters"]["peak_window"]
+        del sample_data["parameters"]["min_depth_pct"]
+        html = generate_html(sample_data)
+
+        assert "Peak/Trough Window: ? days" in html
+        assert "Min Depth: ?%" in html
+
+    def test_script_close_tag_in_data_is_escaped(self, sample_data):
+        """A '</script>' substring in data must not terminate the script tag."""
+        sample_data["downtrends"][0]["sector"] = "Weird</script>Sector"
+        html = generate_html(sample_data)
+
+        assert "Weird<\\/script>Sector" in html
+
+    def test_market_cap_options_derived_from_data(self, sample_data):
+        """Dropdown tiers come from the data, so novel tier names still filter."""
+        sample_data["downtrends"][0]["market_cap_tier"] = "Micro"
+        html = generate_html(sample_data)
+
+        assert '<option value="Micro">Micro</option>' in html
+        assert '<option value="Large">Large ($10B-$200B)</option>' in html
+        # Tiers absent from the data are not offered
+        assert '<option value="Mid">' not in html
+
     def test_html_is_valid_structure(self, sample_data):
         """Test that HTML has valid structure."""
         html = generate_html(sample_data)

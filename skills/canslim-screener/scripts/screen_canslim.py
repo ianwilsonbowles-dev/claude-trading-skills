@@ -17,7 +17,8 @@ Output:
 import argparse
 import os
 import sys
-from datetime import datetime
+import traceback
+from datetime import datetime, timezone
 from typing import Optional
 
 # Add calculators directory to path
@@ -46,7 +47,7 @@ DEFAULT_UNIVERSE = [
     "NVDA",
     "META",
     "TSLA",
-    "BRK.B",
+    "BRK-B",  # FMP uses the dash form; "BRK.B" is silently dropped by the API
     "UNH",
     "JNJ",
     "XOM",
@@ -185,7 +186,12 @@ def analyze_stock(
             print("✗ Quote unavailable")
             return None
 
-        price = quote[0].get("price", 0)
+        price = quote[0].get("price")
+        if not isinstance(price, (int, float)):
+            # A quote without a usable price is treated the same as no quote at all
+            # (never report a fabricated $0.00 price next to a real score).
+            print("✗ Quote missing price")
+            return None
 
         # C Component: Current Quarterly Earnings
         quarterly_income = client.get_income_statement(symbol, period="quarter", limit=8)
@@ -197,10 +203,12 @@ def analyze_stock(
 
         # A Component: Annual Growth
         annual_income = client.get_income_statement(symbol, period="annual", limit=5)
+        # Missing annual data defaults to 0 (not neutral 50) for consistency with
+        # every other component: missing data must never look better than bad data.
         a_result = (
             calculate_annual_growth(annual_income)
             if annual_income
-            else {"score": 50, "error": "No annual data"}
+            else {"score": 0, "error": "No annual data"}
         )
 
         # N Component: Newness / New Highs
@@ -296,7 +304,7 @@ def analyze_stock(
         # Calculate composite score (Phase 3: 7 components - FULL CANSLIM)
         composite = calculate_composite_score_phase3(
             c_score=c_result.get("score", 0),
-            a_score=a_result.get("score", 50),
+            a_score=a_result.get("score", 0),
             n_score=n_result.get("score", 0),
             s_score=s_result.get("score", 0),
             l_score=l_result.get("score", 0),
@@ -307,7 +315,7 @@ def analyze_stock(
         # Check minimum thresholds (Phase 3)
         threshold_check = check_minimum_thresholds_phase3(
             c_score=c_result.get("score", 0),
-            a_score=a_result.get("score", 50),
+            a_score=a_result.get("score", 0),
             n_score=n_result.get("score", 0),
             s_score=s_result.get("score", 0),
             l_score=l_result.get("score", 0),
@@ -341,6 +349,11 @@ def analyze_stock(
 
     except Exception as e:
         print(f"✗ Error: {e}")
+        # Unexpected exceptions (schema changes, calculator bugs) are logged with a
+        # traceback to stderr so headless/cron runs can distinguish real bugs from
+        # ordinary "no data for this ticker" skips.
+        print(f"ERROR: Unexpected exception while analyzing {symbol}:", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return None
 
 
@@ -474,10 +487,21 @@ def main():
 
     results.sort(key=lambda x: x["composite_score"], reverse=True)
 
-    # Display top 5
+    # Display top 5 (flag stocks that fail CANSLIM's own minimum-threshold gate,
+    # so a high composite built on one failed component is never mistaken for a
+    # fully qualifying candidate)
     print("Top 5 Stocks:")
     for i, stock in enumerate(results[:5], 1):
-        print(f"  {i}. {stock['symbol']:6} - {stock['composite_score']:5.1f} ({stock['rating']})")
+        tc = stock.get("threshold_check") or {}
+        tc_flag = "PASS" if tc.get("passes_all") else "FAIL"
+        print(
+            f"  {i}. {stock['symbol']:6} - {stock['composite_score']:5.1f} "
+            f"({stock['rating']}) [thresholds: {tc_flag}]"
+        )
+
+    passing = sum(1 for s in results if (s.get("threshold_check") or {}).get("passes_all"))
+    print()
+    print(f"Minimum-threshold gate: {passing}/{len(results)} stocks pass all 7 thresholds")
 
     print()
 
@@ -490,13 +514,23 @@ def main():
     json_file = os.path.join(args.output_dir, f"canslim_screener_{timestamp}.json")
     md_file = os.path.join(args.output_dir, f"canslim_screener_{timestamp}.md")
 
+    # Surface incomplete runs: once FMPClient trips its rate limiter, every
+    # remaining call returns None and the screen is silently partial.
+    if client.rate_limit_reached:
+        print(
+            "⚠️  WARNING: FMP rate limit was reached mid-run - results are PARTIAL "
+            "(stocks analyzed after the limit have missing data or were skipped).",
+            file=sys.stderr,
+        )
+
     metadata = {
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "schema_version": "3.1",
         "phase": "3.1 (7 components - FULL CANSLIM with multi-period RS)",
         "components_included": ["C", "A", "N", "S", "L", "I", "M"],
         "candidates_analyzed": len(results),
         "universe_size": len(universe),
+        "rate_limit_reached": client.rate_limit_reached,  # True => partial run
         "screening_options": {
             "rs_benchmark": args.rs_benchmark,
             "rs_disabled": args.disable_rs,

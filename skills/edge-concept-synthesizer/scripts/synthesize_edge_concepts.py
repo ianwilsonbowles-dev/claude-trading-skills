@@ -261,7 +261,10 @@ def read_hints(path: Path | None) -> list[dict[str, Any]]:
     """Read optional hints YAML."""
     if path is None:
         return []
-    payload = yaml.safe_load(path.read_text())
+    try:
+        payload = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as exc:
+        raise ConceptSynthesisError(f"failed to parse hints file {path}: {exc}") from exc
     if payload is None:
         return []
     if isinstance(payload, list):
@@ -276,13 +279,22 @@ def read_hints(path: Path | None) -> list[dict[str, Any]]:
 
 
 def discover_ticket_files(tickets_dir: Path) -> list[Path]:
-    """Discover ticket YAML files recursively."""
-    return sorted([path for path in tickets_dir.rglob("*.yaml") if path.is_file()])
+    """Discover ticket YAML files recursively (both .yaml and .yml)."""
+    return sorted(
+        path
+        for pattern in ("*.yaml", "*.yml")
+        for path in tickets_dir.rglob(pattern)
+        if path.is_file()
+    )
 
 
 def read_ticket(path: Path) -> dict[str, Any] | None:
     """Read one ticket YAML file."""
-    payload = yaml.safe_load(path.read_text())
+    try:
+        payload = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as exc:
+        print(f"[WARN] skipping unparseable ticket file {path}: {exc}")
+        return None
     if not isinstance(payload, dict):
         return None
     if "id" not in payload or "hypothesis_type" not in payload:
@@ -331,6 +343,12 @@ def cluster_key(ticket: dict[str, Any]) -> tuple[str, str, str]:
     hypothesis = str(ticket.get("hypothesis_type", "unknown")).strip() or "unknown"
     mechanism = str(ticket.get("mechanism_tag", "uncertain")).strip() or "uncertain"
     regime = str(ticket.get("regime", "Unknown")).strip() or "Unknown"
+    # Canonicalize placeholder values so e.g. explicit regime "unknown" does
+    # not fragment into a separate cluster from a missing regime field.
+    if mechanism.lower() in {"uncertain", "unknown", "n/a"}:
+        mechanism = "uncertain"
+    if regime.lower() in {"unknown", "n/a"}:
+        regime = "Unknown"
     return hypothesis, mechanism, regime
 
 
@@ -395,7 +413,18 @@ def build_concept(
     """Build one concept payload from clustered tickets."""
     hypothesis, mechanism, regime = key
 
-    priority_scores = [safe_float(ticket.get("priority_score")) for ticket in tickets]
+    families = (
+        exportable_families if exportable_families is not None else DEFAULT_EXPORTABLE_FAMILIES
+    )
+
+    # Synthetic (hint-promoted) tickets carry a user-configured placeholder
+    # priority, so exclude them from avg_priority_score to keep the global
+    # concept ranking anchored to real detector evidence.
+    priority_scores = [
+        safe_float(ticket.get("priority_score"))
+        for ticket in tickets
+        if not ticket.get("_synthetic")
+    ]
     avg_priority = statistics.mean(priority_scores) if priority_scores else 0.0
 
     symbols = [symbol for ticket in tickets if (symbol := ticket_symbol(ticket)) is not None]
@@ -420,7 +449,9 @@ def build_concept(
         if (
             isinstance(entry_family, str)
             and entry_family.strip()
-            and entry_family != "research_only"
+            # research_only is excluded unless it is explicitly whitelisted
+            # via the configured exportable families.
+            and (entry_family != "research_only" or entry_family in families)
             and not is_synthetic
         ):
             entry_counter[entry_family.strip()] += 1
@@ -428,9 +459,6 @@ def build_concept(
         for condition in ticket_conditions(ticket):
             condition_counter[condition] += 1
 
-    families = (
-        exportable_families if exportable_families is not None else DEFAULT_EXPORTABLE_FAMILIES
-    )
     recommended_entry_family = choose_recommended_entry_family(entry_counter, families)
     export_ready_v1 = recommended_entry_family in families
 
@@ -676,6 +704,26 @@ def deduplicate_concepts(
     return result, merge_count
 
 
+def disambiguate_concept_ids(concepts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure concept ids are unique within a run.
+
+    Distinct clusters (e.g. regimes "Regime A" vs "regime_a") can sanitize to
+    the identical id; suffix later collisions so downstream consumers that
+    key/overwrite by id cannot silently merge or clobber distinct concepts.
+    """
+    seen: set[str] = set()
+    for concept in concepts:
+        base_id = str(concept.get("id", "concept"))
+        candidate = base_id
+        suffix = 1
+        while candidate in seen:
+            suffix += 1
+            candidate = f"{base_id}_{suffix}"
+        concept["id"] = candidate
+        seen.add(candidate)
+    return concepts
+
+
 def parse_args() -> argparse.Namespace:
     """Parse CLI args."""
     parser = argparse.ArgumentParser(
@@ -801,6 +849,8 @@ def main() -> int:
             )
         else:
             dedup_merged_count = 0
+
+        concepts = disambiguate_concept_ids(concepts)
 
         concepts.sort(
             key=lambda item: (

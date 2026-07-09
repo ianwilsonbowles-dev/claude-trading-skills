@@ -432,6 +432,9 @@ class StockAnalyzer:
 
         Returns:
             Tuple of (CAGR%, consistent_growth, latest_annual_dividend, years_of_growth)
+            where latest_annual_dividend is the trailing-12-month total
+            (falling back to the last full calendar year when no recent
+            payments are recorded).
         """
         if not dividend_history or "historical" not in dividend_history:
             return None, False, None, 0
@@ -440,12 +443,20 @@ class StockAnalyzer:
         if len(dividends) < 4:
             return None, False, None, 0
 
+        def payment_amount(div: dict) -> float:
+            # Prefer the split-adjusted amount: raw `dividend` values are not
+            # comparable across a stock split and would fake a cut/spike.
+            amount = div.get("adjDividend")
+            if not amount:
+                amount = div.get("dividend", 0) or 0
+            return amount
+
         # Sort by date and aggregate by year
         dividends = sorted(dividends, key=lambda x: x["date"])
         annual_dividends = {}
         for div in dividends:
             year = div["date"][:4]
-            annual_dividends[year] = annual_dividends.get(year, 0) + div.get("dividend", 0)
+            annual_dividends[year] = annual_dividends.get(year, 0) + payment_amount(div)
 
         # Exclude current year because partial-year dividends distort CAGR calculations.
         current_year = str(date.today().year)
@@ -465,9 +476,12 @@ class StockAnalyzer:
         # Calculate 3-year CAGR
         cagr = StockAnalyzer.calculate_cagr(div_values[0], div_values[-1], 3)
 
-        # Check consistency (no significant cuts)
+        # Check consistency (no significant cuts) over the full available
+        # history, not just the 4-year CAGR window, so an older cut is not
+        # reported as "Dividend Consistency: Yes"
         consistent = all(
-            div_values[i] >= div_values[i - 1] * 0.95 for i in range(1, len(div_values))
+            all_div_values[i] >= all_div_values[i - 1] * 0.95
+            for i in range(1, len(all_div_values))
         )
 
         # Count consecutive years of growth (from most recent going back)
@@ -478,8 +492,17 @@ class StockAnalyzer:
             else:
                 break
 
-        # Latest annual dividend
-        latest_annual_dividend = div_values[-1]
+        # Latest annual dividend for the yield calculation: use the
+        # trailing-12-month total. The calendar-year series above (current
+        # year excluded) is kept for CAGR only -- reusing the last full
+        # year's sum would understate yield for fast growers evaluated
+        # mid-year. Fall back to the last full year when no payments fall
+        # inside the trailing window (e.g. stale history).
+        ttm_cutoff = (date.today() - timedelta(days=365)).isoformat()
+        ttm_dividend = sum(
+            payment_amount(div) for div in dividends if div["date"] > ttm_cutoff
+        )
+        latest_annual_dividend = ttm_dividend if ttm_dividend > 0 else div_values[-1]
 
         return cagr, consistent, latest_annual_dividend, years_of_growth
 
@@ -823,7 +846,9 @@ def screen_dividend_growth_pullbacks(
         )
     else:
         print("Step 1: Initial screening using FMP Stock Screener...", file=sys.stderr)
-        candidates = client.screen_stocks(min_market_cap=2000000000)
+        # Restrict to NYSE/NASDAQ so results match the "Exchange: NYSE, NASDAQ"
+        # criterion printed above and in the report.
+        candidates = client.screen_stocks(min_market_cap=2000000000, exchange="NYSE,NASDAQ")
         print(f"Found {len(candidates)} initial candidates", file=sys.stderr)
 
     if not candidates:
@@ -958,7 +983,6 @@ def screen_dividend_growth_pullbacks(
             continue
 
         # Extract additional metrics
-        income_stmts[0] if income_stmts else {}
         latest_metrics = key_metrics[0] if key_metrics else {}
 
         # Check if this is a REIT (uses different payout ratio calculation)

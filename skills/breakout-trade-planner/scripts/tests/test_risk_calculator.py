@@ -53,10 +53,14 @@ class TestDeriveTradePrices:
         with pytest.raises(ValueError, match="last_contraction_low must be positive"):
             derive_trade_prices(100.0, 0)
 
-    def test_stop_above_entry_raises(self):
-        # pivot=10, last_low=15 → stop=14.85, signal=10.01 → stop > signal
-        with pytest.raises(ValueError, match="stop_loss.*must be below"):
+    def test_low_above_pivot_raises(self):
+        # last_low=15 above pivot=10 — invalid VCP structure
+        with pytest.raises(ValueError, match="last_contraction_low.*must be below pivot"):
             derive_trade_prices(10.0, 15.0)
+
+    def test_low_equal_to_pivot_raises(self):
+        with pytest.raises(ValueError, match="last_contraction_low.*must be below pivot"):
+            derive_trade_prices(100.0, 100.0)
 
 
 class TestCalculateRisks:
@@ -189,6 +193,16 @@ class TestCalculatePositionSize:
         )
         assert result["shares"] == 0
         assert result["binding_constraint"] == "sizing_multiplier_zero"
+
+    def test_worst_entry_at_or_below_stop_raises(self):
+        with pytest.raises(ValueError, match="worst_entry.*must be above stop_loss"):
+            calculate_position_size(
+                worst_entry=95.0,
+                stop_loss=95.0,
+                account_size=100_000,
+                base_risk_pct=0.5,
+                sizing_multiplier=1.0,
+            )
 
     def test_sector_constraint_limits_shares(self):
         unconstrained = calculate_position_size(

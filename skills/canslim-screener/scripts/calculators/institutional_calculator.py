@@ -20,7 +20,7 @@ Scoring:
 - 90 points: Superinvestor present + good holder count
 - 80 points: 30-50 holders + 20-40% ownership OR 100-150 holders + 40-70% ownership
 - 60 points: Acceptable but suboptimal ranges
-- 40 points: <20% or >80% ownership
+- 40 points: <20% or >70% ownership
 - 20 points: <10% or >90% ownership
 - 0 points: Institutional data unavailable or extreme ranges
 """
@@ -113,9 +113,19 @@ def calculate_institutional_sponsorship(
         preset_ownership_pct = institutional_holders.get("ownership_pct")
         holder_list = institutional_holders.get("top_holders") or []
     else:
-        num_holders = len(institutional_holders)
+        # Deduplicate legacy holder lists by holder name, keeping the most
+        # recent dateReported row per institution - endpoints returning
+        # historical snapshots would otherwise inflate num_holders and
+        # total_shares_held proportionally to the number of rows.
+        deduped: dict = {}
+        for idx, entry in enumerate(institutional_holders):
+            key = entry.get("holder") or f"__unnamed_{idx}"
+            prev = deduped.get(key)
+            if prev is None or (entry.get("dateReported") or "") > (prev.get("dateReported") or ""):
+                deduped[key] = entry
+        holder_list = list(deduped.values())
+        num_holders = len(holder_list)
         preset_ownership_pct = None
-        holder_list = institutional_holders
 
     # Check for superinvestors (the top holders carry the names)
     superinvestors_found = []
@@ -179,10 +189,11 @@ def calculate_institutional_sponsorship(
                     file=sys.stderr,
                 )
             else:
-                quality_warning += " Finviz fallback also unavailable. Score reduced by 50%."
+                # "Score reduced by 50%." is appended once by the final check below.
+                quality_warning += " Finviz fallback also unavailable."
         except Exception as e:
             print(f"WARNING: Finviz fallback failed for {symbol}: {e}", file=sys.stderr)
-            quality_warning += " Finviz fallback failed. Score reduced by 50%."
+            quality_warning += " Finviz fallback failed."
 
     # Final warning if ownership % still unavailable
     if ownership_pct is None:
@@ -203,6 +214,14 @@ def calculate_institutional_sponsorship(
             num_holders, ownership_pct, superinvestor_present, quality_warning
         )
 
+    # Mixed-source guard: Finviz ownership % combined with FMP holder counts is
+    # not a single consistent snapshot (different share base / report dates), so
+    # cap the score below the perfect-signal range and flag it for downstream use.
+    mixed_source = data_source == "Finviz"
+    if mixed_source and score > 80:
+        score = 80
+        quality_warning += " Score capped at 80 (mixed FMP holder counts + Finviz ownership %)."
+
     # Generate interpretation
     interpretation = interpret_institutional_sponsorship(
         num_holders, ownership_pct, superinvestor_present, superinvestors_found
@@ -219,6 +238,8 @@ def calculate_institutional_sponsorship(
         "interpretation": interpretation,
         "quality_warning": quality_warning,
         "data_source": data_source,  # "FMP" or "Finviz"
+        "mixed_source": mixed_source,  # True when ownership % and holder counts differ in source
+        "error": None,  # always present per the documented contract
     }
 
 
@@ -261,13 +282,17 @@ def score_institutional_sponsorship(
 
     # Full scoring with ownership %
     base_score = 0
+    superinvestor_scored = False
 
     # O'Neil's Sweet Spot: 50-100 holders + 30-60% ownership
     if 50 <= num_holders <= 100 and 30 <= ownership_pct <= 60:
         base_score = 100
-    # Superinvestor present + good holder count
-    elif superinvestor_present and 30 <= num_holders <= 150:
+    # Superinvestor present + good holder count. Gated on non-extreme ownership:
+    # a superinvestor on the register cannot restore the buying power of an
+    # overcrowded (>80%) name or offset extreme underownership (<10%).
+    elif superinvestor_present and 30 <= num_holders <= 150 and 10 <= ownership_pct <= 80:
         base_score = 90
+        superinvestor_scored = True
     # Good ranges (slightly outside sweet spot)
     elif (30 <= num_holders < 50 and 20 <= ownership_pct <= 40) or (
         100 < num_holders <= 150 and 40 <= ownership_pct <= 70
@@ -281,14 +306,16 @@ def score_institutional_sponsorship(
     # Extreme ownership (check narrower range first)
     elif ownership_pct < 10 or ownership_pct > 90:
         base_score = 20
-    # Suboptimal ownership
-    elif ownership_pct < 20 or ownership_pct > 80:
+    # Suboptimal ownership (contiguous with the extreme band: >70 trends toward
+    # O'Neil's overcrowded territory rather than falling through to the default)
+    elif ownership_pct < 20 or ownership_pct > 70:
         base_score = 40
     else:
         base_score = 50  # Default for other combinations
 
-    # Superinvestor bonus
-    if superinvestor_present and base_score < 100:
+    # Superinvestor bonus (not stacked on top of the superinvestor-specific
+    # branch above, which already priced in the same signal)
+    if superinvestor_present and not superinvestor_scored and base_score < 100:
         base_score = min(base_score + 10, 100)
 
     return base_score

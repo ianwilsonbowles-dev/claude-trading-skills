@@ -9,6 +9,7 @@ import tempfile
 
 import pytest
 from plan_breakout_trades import (
+    generate_markdown,
     generate_plans,
     load_input,
     process_candidate,
@@ -28,6 +29,8 @@ def _make_args(**overrides) -> argparse.Namespace:
         "stop_buffer_pct": 1.0,
         "max_chase_pct": 2.0,
         "pivot_buffer_pct": 0.1,
+        "max_risk_pct": 8.0,
+        "max_input_age_minutes": 60.0,
         "current_exposure_json": None,
         "output_dir": "/tmp/test_plans",
     }
@@ -325,3 +328,41 @@ class TestGeneratePlans:
         meta = plans["input_metadata"]
         assert meta["candidates_in_file"] == 1
         assert meta["input_scope"] == "top_n_only"
+
+    def test_stale_input_flagged(self):
+        # Fixture generated_at is far in the past — must produce STALE_INPUT
+        data = _make_input_data([_make_vcp_result()])
+        args = _make_args()
+        plans = generate_plans(data, args)
+        assert any(w["code"] == "STALE_INPUT" for w in plans["warnings"])
+        assert plans["input_metadata"]["input_age_minutes"] is not None
+
+    def test_missing_generated_at_flagged(self):
+        data = _make_input_data([_make_vcp_result()])
+        del data["metadata"]["generated_at"]
+        args = _make_args()
+        plans = generate_plans(data, args)
+        assert any(w["code"] == "STALE_INPUT" for w in plans["warnings"])
+        assert plans["input_metadata"]["input_age_minutes"] is None
+
+    def test_markdown_renders_revalidation_end_to_end(self):
+        # Regression: Breakout-state candidate must survive generate_plans +
+        # generate_markdown (revalidation section indexes r['pivot'] and
+        # r['current_price'] directly).
+        result = _make_vcp_result(
+            symbol="BRK",
+            score=85.0,
+            state="Breakout",
+            valid_vcp=True,
+            breakout_volume=True,
+            distance_from_pivot=1.5,
+            price=101.0,
+        )
+        data = _make_input_data([result])
+        args = _make_args()
+        plans = generate_plans(data, args)
+        assert plans["summary"]["revalidation_count"] == 1
+        md = generate_markdown(plans)
+        assert "Revalidation" in md
+        assert "BRK" in md
+        assert "$100.00" in md  # pivot rendered

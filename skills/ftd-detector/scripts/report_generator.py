@@ -36,10 +36,14 @@ def generate_markdown_report(analysis: dict, output_file: str):
     lines.append("")
     lines.append(f"**Generated:** {metadata.get('generated_at', 'N/A')}")
     prices = metadata.get("index_prices", {})
+    # Label live quotes: the state machine runs on daily closes only, so an
+    # intraday quote can show price action the state doesn't yet reflect.
+    sp_tag = " (live quote, unconfirmed)" if prices.get("sp500_source") == "live_quote" else ""
+    qqq_tag = " (live quote, unconfirmed)" if prices.get("qqq_source") == "live_quote" else ""
     if prices.get("sp500"):
-        lines.append(f"**S&P 500:** ${prices['sp500']:.2f}")
+        lines.append(f"**S&P 500:** ${prices['sp500']:.2f}{sp_tag}")
     if prices.get("qqq"):
-        lines.append(f"**QQQ:** ${prices['qqq']:.2f}")
+        lines.append(f"**QQQ (Nasdaq-100 proxy):** ${prices['qqq']:.2f}{qqq_tag}")
     lines.append("")
 
     # ── Market Timing Status ─────────────────────────────────────────────
@@ -193,10 +197,14 @@ def generate_markdown_report(analysis: dict, output_file: str):
                     f"(Day {inv.get('days_after_ftd')}, close ${inv.get('invalidation_close', 0):.2f} "
                     f"below FTD low ${inv.get('ftd_low', 0):.2f})"
                 )
+            elif inv.get("insufficient_data"):
+                lines.append(
+                    f"- **FTD Invalidation Check:** skipped — {inv.get('reason', 'insufficient data')}"
+                )
             else:
                 lines.append(
                     f"- **FTD Valid:** {inv.get('days_since_ftd', 0)} days since FTD "
-                    f"(FTD low: ${inv.get('ftd_low', 0):.2f})"
+                    f"(FTD low: ${inv.get('ftd_low') or 0:.2f})"
                 )
 
         if pt:

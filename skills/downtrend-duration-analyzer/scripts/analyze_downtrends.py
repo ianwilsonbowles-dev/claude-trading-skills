@@ -12,7 +12,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -100,9 +100,15 @@ def fetch_stock_list(api_key: str, sector: str | None = None) -> list[dict]:
         if response.status_code != 200:
             continue
         try:
-            return response.json()
+            data = response.json()
         except ValueError:
             continue
+        if not isinstance(data, list):
+            # FMP returns 200 with an error object on bad key / rate limit
+            msg = data.get("Error Message", data) if isinstance(data, dict) else data
+            print(f"Error fetching stock list ({url}): {msg}", file=sys.stderr)
+            continue
+        return data
     print("Error fetching stock list: all screener endpoints failed", file=sys.stderr)
     return []
 
@@ -146,9 +152,12 @@ def fetch_historical_prices(
             if historical is not None:
                 _endpoint_failures[base_url] = 0
                 df = pd.DataFrame(historical)
-                if df.empty:
-                    return df
+                if df.empty or "date" not in df.columns:
+                    return pd.DataFrame()
                 df["date"] = pd.to_datetime(df["date"])
+                if "close" in df.columns:
+                    # NaN closes silently suppress peak/trough detection
+                    df = df.dropna(subset=["close"])
                 df = df.sort_values("date").reset_index(drop=True)
                 return df[["date", "open", "high", "low", "close", "volume"]]
             _endpoint_failures[base_url] = _endpoint_failures.get(base_url, 0) + 1
@@ -172,16 +181,15 @@ def detect_peaks_troughs(
     peaks = []
     troughs = []
 
+    # Peak: highest in peak_window-sized window
     for i in range(peak_window, n - peak_window):
-        window_start = i - peak_window
-        window_end = i + peak_window + 1
-        window = closes[window_start:window_end]
-
-        # Peak: highest in window
+        window = closes[i - peak_window : i + peak_window + 1]
         if closes[i] == np.max(window):
             peaks.append(i)
 
-        # Trough: lowest in window
+    # Trough: lowest in trough_window-sized window
+    for i in range(trough_window, n - trough_window):
+        window = closes[i - trough_window : i + trough_window + 1]
         if closes[i] == np.min(window):
             troughs.append(i)
 
@@ -226,7 +234,8 @@ def find_downtrends(
         trough_price = closes[trough_idx]
         trough_date = dates[trough_idx]
 
-        # Calculate depth and duration
+        # Calculate depth and duration (index difference = trading days,
+        # not calendar days — labeled as such in all reports)
         depth_pct = ((trough_price - peak_price) / peak_price) * 100
         duration_days = int(trough_idx - peak_idx)
 
@@ -302,11 +311,11 @@ def compute_statistics(downtrends: list[dict]) -> dict[str, Any]:
     durations = [dt["duration_days"] for dt in downtrends]
     return {
         "total_downtrends": len(downtrends),
-        "median_duration_days": int(np.median(durations)),
+        "median_duration_days": round(np.median(durations)),
         "mean_duration_days": round(np.mean(durations), 1),
-        "p25_duration_days": int(np.percentile(durations, 25)),
-        "p75_duration_days": int(np.percentile(durations, 75)),
-        "p90_duration_days": int(np.percentile(durations, 90)),
+        "p25_duration_days": round(np.percentile(durations, 25)),
+        "p75_duration_days": round(np.percentile(durations, 75)),
+        "p90_duration_days": round(np.percentile(durations, 90)),
     }
 
 
@@ -325,7 +334,7 @@ def group_statistics(downtrends: list[dict], group_key: str) -> dict[str, dict[s
         durations = [dt["duration_days"] for dt in group_downtrends]
         result[key] = {
             "count": len(group_downtrends),
-            "median_days": int(np.median(durations)),
+            "median_days": round(np.median(durations)),
             "mean_days": round(np.mean(durations), 1),
         }
 
@@ -357,11 +366,13 @@ def generate_markdown_report(analysis_result: dict[str, Any], output_path: Path)
             "| Metric | Value |",
             "|--------|-------|",
             f"| Total Downtrends | {summary['total_downtrends']:,} |",
-            f"| Median Duration | {summary['median_duration_days']} days |",
-            f"| Mean Duration | {summary['mean_duration_days']} days |",
-            f"| 25th Percentile | {summary['p25_duration_days']} days |",
-            f"| 75th Percentile | {summary['p75_duration_days']} days |",
-            f"| 90th Percentile | {summary['p90_duration_days']} days |",
+            f"| Median Duration | {summary['median_duration_days']} trading days |",
+            f"| Mean Duration | {summary['mean_duration_days']} trading days |",
+            f"| 25th Percentile | {summary['p25_duration_days']} trading days |",
+            f"| 75th Percentile | {summary['p75_duration_days']} trading days |",
+            f"| 90th Percentile | {summary['p90_duration_days']} trading days |",
+            "",
+            "*Durations are trading days (peak-to-trough bar count), not calendar days.*",
             "",
         ]
     )
@@ -371,7 +382,7 @@ def generate_markdown_report(analysis_result: dict[str, Any], output_path: Path)
             [
                 "## By Market Cap Tier",
                 "",
-                "| Tier | Count | Median | Mean |",
+                "| Tier | Count | Median (trading days) | Mean (trading days) |",
                 "|------|-------|--------|------|",
             ]
         )
@@ -380,7 +391,7 @@ def generate_markdown_report(analysis_result: dict[str, Any], output_path: Path)
             if tier in by_market_cap:
                 stats = by_market_cap[tier]
                 lines.append(
-                    f"| {tier} | {stats['count']} | {stats['median_days']} days | {stats['mean_days']} days |"
+                    f"| {tier} | {stats['count']} | {stats['median_days']} | {stats['mean_days']} |"
                 )
         lines.append("")
 
@@ -389,13 +400,13 @@ def generate_markdown_report(analysis_result: dict[str, Any], output_path: Path)
             [
                 "## By Sector",
                 "",
-                "| Sector | Count | Median | Mean |",
+                "| Sector | Count | Median (trading days) | Mean (trading days) |",
                 "|--------|-------|--------|------|",
             ]
         )
         for sector, stats in sorted(by_sector.items(), key=lambda x: x[1]["median_days"]):
             lines.append(
-                f"| {sector} | {stats['count']} | {stats['median_days']} days | {stats['mean_days']} days |"
+                f"| {sector} | {stats['count']} | {stats['median_days']} | {stats['mean_days']} |"
             )
         lines.append("")
 
@@ -491,17 +502,21 @@ def main() -> None:
         if i % 10 == 0:
             print(f"  Progress: {i}/{len(stocks)} stocks processed")
 
-        downtrends = analyze_symbol(
-            api_key,
-            symbol,
-            sector,
-            market_cap,
-            from_date,
-            to_date,
-            args.peak_window,
-            args.trough_window,
-            args.min_depth,
-        )
+        try:
+            downtrends = analyze_symbol(
+                api_key,
+                symbol,
+                sector,
+                market_cap,
+                from_date,
+                to_date,
+                args.peak_window,
+                args.trough_window,
+                args.min_depth,
+            )
+        except Exception as e:  # one bad ticker must not abort the batch
+            print(f"  Error analyzing {symbol}: {e}", file=sys.stderr)
+            continue
         all_downtrends.extend(downtrends)
 
     print(f"Found {len(all_downtrends)} downtrend periods")
@@ -514,7 +529,7 @@ def main() -> None:
     # Build result
     result = {
         "schema_version": "1.0",
-        "analysis_date": datetime.now().isoformat() + "Z",
+        "analysis_date": datetime.now(timezone.utc).isoformat(),
         "parameters": {
             "lookback_years": args.lookback_years,
             "sector_filter": args.sector,

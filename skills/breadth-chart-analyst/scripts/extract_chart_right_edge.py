@@ -38,6 +38,9 @@ def extract_right_edge(image_path: str, right_percentage: int = 25, output_path:
     Returns:
         Path to the extracted image
     """
+    if not 0 < right_percentage <= 100:
+        raise ValueError(f"right_percentage must be in (0, 100], got {right_percentage}")
+
     # Open the image
     img = Image.open(image_path)
     width, height = img.size
@@ -74,6 +77,9 @@ def extract_right_edge_with_marker(
     Returns:
         Tuple of (cropped_image_path, marked_full_image_path)
     """
+    if not 0 < right_percentage <= 100:
+        raise ValueError(f"right_percentage must be in (0, 100], got {right_percentage}")
+
     # Open the image
     img = Image.open(image_path)
     width, height = img.size
@@ -94,10 +100,19 @@ def extract_right_edge_with_marker(
     draw.line([(left, 0), (left, height)], fill=line_color, width=line_width)
 
     # Add text label
-    try:
-        # Try to use a default font
-        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 20)
-    except Exception:
+    # Try platform TTF fonts (macOS, Linux/DejaVu) before PIL's tiny bitmap default
+    font = None
+    for font_path in (
+        "/System/Library/Fonts/Helvetica.ttc",  # macOS
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",  # Debian/Ubuntu/Raspberry Pi
+        "DejaVuSans.ttf",  # PIL bundled font search
+    ):
+        try:
+            font = ImageFont.truetype(font_path, 20)
+            break
+        except Exception:
+            continue
+    if font is None:
         font = ImageFont.load_default()
 
     label = f"← Analysis Region ({right_percentage}%)"
@@ -151,7 +166,7 @@ def process_breadth_charts(charts_dir: str, right_percentage: int = 25) -> dict:
         filename_lower = filename.lower()
         is_breadth_chart = any(keyword in filename_lower for keyword in breadth_keywords)
 
-        if is_breadth_chart or True:  # Process all images for now
+        if is_breadth_chart:
             image_path = os.path.join(charts_dir, filename)
 
             # Skip already processed files
@@ -204,6 +219,10 @@ Examples:
     )
 
     args = parser.parse_args()
+
+    if not 0 < args.percent <= 100:
+        print(f"Error: --percent must be between 1 and 100, got {args.percent}", file=sys.stderr)
+        sys.exit(1)
 
     # Directory mode
     if args.dir:

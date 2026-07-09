@@ -112,6 +112,22 @@ class DraftReview:
 # ---------------------------------------------------------------------------
 
 
+def _get_section(draft: dict, key: str) -> dict:
+    """Return a top-level draft section, tolerating null / non-mapping values.
+
+    A draft YAML with a bare ``entry:`` / ``exit:`` / ``risk:`` key parses to
+    None; plain ``draft.get(key, {})`` would then return None and crash the
+    whole review run on the subsequent ``.get()`` call.
+    """
+    section = draft.get(key)
+    return section if isinstance(section, dict) else {}
+
+
+def _term_in_text(term: str, text: str) -> bool:
+    """Word-boundary containment check (avoids e.g. 'trendy' matching 'trend')."""
+    return re.search(rf"\b{re.escape(term)}\b", text) is not None
+
+
 def _severity_from_score(score: int) -> str:
     if score < 30:
         return "fail"
@@ -133,7 +149,7 @@ def evaluate_c1(draft: dict) -> ReviewFinding:
             revision_instruction="Expand thesis to describe the causal mechanism behind the expected edge.",
         )
     lower = thesis.lower()
-    has_domain = any(term in lower for term in DOMAIN_TERMS)
+    has_domain = any(_term_in_text(term, lower) for term in DOMAIN_TERMS)
     if len(words) < 10 and not has_domain:
         return ReviewFinding(
             criterion="C1_edge_plausibility",
@@ -143,13 +159,13 @@ def evaluate_c1(draft: dict) -> ReviewFinding:
             revision_instruction="Add specific causal mechanism (e.g., institutional participation, earnings drift).",
         )
     # Continuous scoring for the pass path
-    domain_count = sum(1 for term in DOMAIN_TERMS if term in lower)
+    domain_count = sum(1 for term in DOMAIN_TERMS if _term_in_text(term, lower))
     score = 50 + min(domain_count * 10, 30)
     if len(words) >= 10:
         score += 10
     if len(words) > 20:
         score += 10
-    has_mechanism = any(kw in lower for kw in MECHANISM_KEYWORDS)
+    has_mechanism = any(_term_in_text(kw, lower) for kw in MECHANISM_KEYWORDS)
     if has_mechanism:
         score += 10
     score = min(score, 95)
@@ -163,7 +179,7 @@ def evaluate_c1(draft: dict) -> ReviewFinding:
 
 def evaluate_c2(draft: dict) -> ReviewFinding:
     """C2: Overfitting Risk."""
-    entry = draft.get("entry", {})
+    entry = _get_section(draft, "entry")
     conditions = entry.get("conditions", []) if isinstance(entry.get("conditions"), list) else []
     trend_filter = (
         entry.get("trend_filter", []) if isinstance(entry.get("trend_filter"), list) else []
@@ -218,7 +234,7 @@ def evaluate_c2(draft: dict) -> ReviewFinding:
 
 def estimate_annual_opportunities(draft: dict) -> int:
     """Estimate yearly trading signals from condition restrictiveness."""
-    entry = draft.get("entry", {})
+    entry = _get_section(draft, "entry")
     conditions = entry.get("conditions", []) if isinstance(entry.get("conditions"), list) else []
     trend_filter = (
         entry.get("trend_filter", []) if isinstance(entry.get("trend_filter"), list) else []
@@ -310,13 +326,20 @@ def evaluate_c4(draft: dict) -> ReviewFinding:
 
 def evaluate_c5(draft: dict) -> ReviewFinding:
     """C5: Exit Calibration."""
-    exit_conf = draft.get("exit", {})
-    stop = float(exit_conf.get("stop_loss_pct", 0))
+    exit_conf = _get_section(draft, "exit")
+    stop_raw = exit_conf.get("stop_loss_pct")
     rr = float(exit_conf.get("take_profit_rr", 0))
 
     problems = []
-    if stop > 0.15:
-        problems.append(f"stop_loss_pct={stop:.0%} exceeds 15%")
+    if stop_raw is None:
+        # An absent stop is not a deliberately tight 0% stop: no risk exit
+        # was ever specified, so it must not pass as "acceptable".
+        stop = 0.0
+        problems.append("stop_loss_pct undefined (no stop-loss specified)")
+    else:
+        stop = float(stop_raw)
+        if stop > 0.15:
+            problems.append(f"stop_loss_pct={stop:.0%} exceeds 15%")
     if rr < 1.5:
         problems.append(f"take_profit_rr={rr:.1f} below 1.5")
 
@@ -341,21 +364,32 @@ def evaluate_c5(draft: dict) -> ReviewFinding:
 
 def evaluate_c6(draft: dict) -> ReviewFinding:
     """C6: Risk Concentration."""
-    risk = draft.get("risk", {})
-    rpt = float(risk.get("risk_per_trade", 0))
-    mp = int(risk.get("max_positions", 0))
+    risk = _get_section(draft, "risk")
+    rpt_raw = risk.get("risk_per_trade")
+    mp_raw = risk.get("max_positions")
 
     problems = []
     worst_score = 80
-    if rpt > 0.02:
-        problems.append(f"risk_per_trade={rpt:.1%} exceeds 2%")
+    if rpt_raw is None:
+        # Undefined position sizing must not read as "zero risk = safest".
+        problems.append("risk_per_trade undefined (no position sizing specified)")
         worst_score = min(worst_score, 10)
-    elif rpt > 0.015:
-        problems.append(f"risk_per_trade={rpt:.1%} exceeds 1.5%")
-        worst_score = min(worst_score, 40)
-    if mp > 10:
-        problems.append(f"max_positions={mp} exceeds 10")
+    else:
+        rpt = float(rpt_raw)
+        if rpt > 0.02:
+            problems.append(f"risk_per_trade={rpt:.1%} exceeds 2%")
+            worst_score = min(worst_score, 10)
+        elif rpt > 0.015:
+            problems.append(f"risk_per_trade={rpt:.1%} exceeds 1.5%")
+            worst_score = min(worst_score, 40)
+    if mp_raw is None:
+        problems.append("max_positions undefined (no concentration limit specified)")
         worst_score = min(worst_score, 10)
+    else:
+        mp = int(mp_raw)
+        if mp > 10:
+            problems.append(f"max_positions={mp} exceeds 10")
+            worst_score = min(worst_score, 10)
 
     severity = _severity_from_score(worst_score)
     reason = "; ".join(problems) if problems else "Risk parameters within acceptable range."
@@ -377,7 +411,7 @@ def evaluate_c7(draft: dict, exportable_families: set[str] | None = None) -> Rev
     families = (
         exportable_families if exportable_families is not None else DEFAULT_EXPORTABLE_FAMILIES
     )
-    entry = draft.get("entry", {})
+    entry = _get_section(draft, "entry")
     conditions = entry.get("conditions", []) if isinstance(entry.get("conditions"), list) else []
     has_volume = any("volume" in str(c).lower() for c in conditions)
 
@@ -702,10 +736,36 @@ def main(argv: list[str] | None = None) -> int:
         if not drafts:
             raise ReviewError("No valid drafts to review.")
 
-        reviews = [
-            review_draft(d, strict_export=args.strict_export, exportable_families=ef_override)
-            for d in drafts
-        ]
+        reviews = []
+        for d in drafts:
+            try:
+                reviews.append(
+                    review_draft(
+                        d, strict_export=args.strict_export, exportable_families=ef_override
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad draft must not kill the batch
+                draft_id = str(d.get("id", "unknown"))
+                print(f"[WARN] Review of draft '{draft_id}' failed: {exc}", file=sys.stderr)
+                reviews.append(
+                    DraftReview(
+                        draft_id=draft_id,
+                        verdict="REJECT",
+                        confidence_score=0,
+                        export_eligible=False,
+                        findings=[
+                            ReviewFinding(
+                                criterion="review_error",
+                                score=0,
+                                severity="fail",
+                                reason=f"Review crashed: {exc}",
+                                revision_instruction=(
+                                    "Fix draft structure so all sections parse as mappings."
+                                ),
+                            )
+                        ],
+                    )
+                )
         output = build_output(source, len(drafts), reviews)
 
         output_dir.mkdir(parents=True, exist_ok=True)

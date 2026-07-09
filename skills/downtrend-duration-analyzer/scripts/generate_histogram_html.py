@@ -127,10 +127,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="marketCapFilter">Market Cap</label>
                 <select id="marketCapFilter" onchange="updateCharts()">
                     <option value="all">All Market Caps</option>
-                    <option value="Mega">Mega ($200B+)</option>
-                    <option value="Large">Large ($10B-$200B)</option>
-                    <option value="Mid">Mid ($2B-$10B)</option>
-                    <option value="Small">Small (<$2B)</option>
+                    {market_cap_options}
                 </select>
             </div>
             <div class="control-group">
@@ -165,6 +162,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             const marketCap = document.getElementById('marketCapFilter').value;
 
             return allDowntrends.filter(d => {{
+                if (!Number.isFinite(d.duration_days)) return false;
                 const sectorMatch = sector === 'all' || d.sector === sector;
                 const capMatch = marketCap === 'all' || d.market_cap_tier === marketCap;
                 return sectorMatch && capMatch;
@@ -204,23 +202,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value">${{Math.round(stats.median)}}</div>
-                    <div class="stat-label">Median (days)</div>
+                    <div class="stat-label">Median (trading days)</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value">${{stats.mean.toFixed(1)}}</div>
-                    <div class="stat-label">Mean (days)</div>
+                    <div class="stat-label">Mean (trading days)</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value">${{stats.p25}}</div>
-                    <div class="stat-label">P25 (days)</div>
+                    <div class="stat-label">P25 (trading days)</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value">${{stats.p75}}</div>
-                    <div class="stat-label">P75 (days)</div>
+                    <div class="stat-label">P75 (trading days)</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value">${{stats.p90}}</div>
-                    <div class="stat-label">P90 (days)</div>
+                    <div class="stat-label">P90 (trading days)</div>
                 </div>
             `;
         }}
@@ -265,8 +263,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
             Plotly.newPlot('histogram', [histTrace], histLayout, {{ responsive: true }});
 
-            // Box plot by market cap
-            const marketCaps = ['Mega', 'Large', 'Mid', 'Small'];
+            // Box plot by market cap — tiers derived from the data itself,
+            // ordered by size with unknown tiers appended
+            const tierOrder = ['Mega', 'Large', 'Mid', 'Small'];
+            const marketCaps = Array.from(new Set(allDowntrends.map(d => d.market_cap_tier)))
+                .sort((a, b) => {{
+                    const ia = tierOrder.indexOf(a), ib = tierOrder.indexOf(b);
+                    return (ia === -1 ? tierOrder.length : ia) - (ib === -1 ? tierOrder.length : ib);
+                }});
             const boxTraces = marketCaps.map(cap => {{
                 const capData = data.filter(d => d.market_cap_tier === cap);
                 return {{
@@ -306,6 +310,30 @@ def generate_sector_options(downtrends: list[dict]) -> str:
     return "\n".join(f'                    <option value="{s}">{s}</option>' for s in sectors)
 
 
+# Labels for the known market cap tiers; unknown tiers fall back to the raw value
+MARKET_CAP_TIER_LABELS = {
+    "Mega": "Mega ($200B+)",
+    "Large": "Large ($10B-$200B)",
+    "Mid": "Mid ($2B-$10B)",
+    "Small": "Small (<$2B)",
+}
+
+
+def generate_market_cap_options(downtrends: list[dict]) -> str:
+    """Generate HTML options for market cap dropdown from the actual data.
+
+    Deriving tiers from the data (rather than hardcoding) keeps the filter
+    working if upstream tier naming changes.
+    """
+    tiers = set(d.get("market_cap_tier", "Unknown") for d in downtrends)
+    ordered = [t for t in MARKET_CAP_TIER_LABELS if t in tiers]
+    ordered += sorted(t for t in tiers if t not in MARKET_CAP_TIER_LABELS)
+    return "\n".join(
+        f'                    <option value="{t}">{MARKET_CAP_TIER_LABELS.get(t, t)}</option>'
+        for t in ordered
+    )
+
+
 def generate_html(data: dict[str, Any]) -> str:
     """Generate the HTML visualization."""
     params = data.get("parameters", {})
@@ -313,15 +341,20 @@ def generate_html(data: dict[str, Any]) -> str:
     downtrends = data.get("downtrends", [])
 
     sector_options = generate_sector_options(downtrends)
+    market_cap_options = generate_market_cap_options(downtrends)
 
     html = HTML_TEMPLATE.format(
-        analysis_date=data.get("analysis_date", "Unknown")[:10],
+        # `or` also covers a JSON null analysis_date (None[:10] would raise)
+        analysis_date=(data.get("analysis_date") or "Unknown")[:10],
         lookback_years=params.get("lookback_years", "?"),
         total_downtrends=summary.get("total_downtrends", 0),
-        peak_window=params.get("peak_window", 20),
-        min_depth=params.get("min_depth_pct", 5.0),
+        # unknown params must render as unknown, not fabricated defaults
+        peak_window=params.get("peak_window", "?"),
+        min_depth=params.get("min_depth_pct", "?"),
         sector_options=sector_options,
-        downtrends_json=json.dumps(downtrends),
+        market_cap_options=market_cap_options,
+        # escape '</' so an embedded '</script>' can't terminate the script tag
+        downtrends_json=json.dumps(downtrends).replace("</", "<\\/"),
     )
 
     return html

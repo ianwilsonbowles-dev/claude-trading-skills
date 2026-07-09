@@ -42,7 +42,9 @@ INSTRUMENT_DIGIT_HINTS: dict[str, tuple[int, int]] = {
     "GC": (3, 4),
     "SPY": (2, 3),
     "SPX": (4, 5),
-    "VIX": (1, 2),
+    # VIX has printed in the high double digits in past crises; allow 3 digits
+    # so a genuine 100+ print is not false-flagged as a scale error.
+    "VIX": (1, 3),
     "TLT": (2, 3),
     "SLV": (2, 2),
     "SI": (2, 2),
@@ -75,10 +77,14 @@ def _extract_instrument_prices(content: str) -> dict[str, list[tuple[float, int]
     for tmatch in ticker_pat.finditer(content):
         instrument = tmatch.group(1)
         rest = content[tmatch.end() - 1 : tmatch.end() + 80]
-        price_m = re.search(r"\$([0-9,]+(?:\.[0-9]+)?)", rest)
+        price_m = re.search(r"(-\s*)?\$(-?[0-9,]+(?:\.[0-9]+)?)", rest)
         if not price_m:
             continue
-        price_str = price_m.group(1).replace(",", "")
+        if price_m.group(1) or price_m.group(2).startswith("-"):
+            # Negative price (e.g. April-2020 negative WTI): skip the scale
+            # heuristics rather than validating a sign-flipped magnitude.
+            continue
+        price_str = price_m.group(2).replace(",", "")
         try:
             price = float(price_str)
         except ValueError:
@@ -260,12 +266,14 @@ def infer_year(
     as_of: date | None,
     content: str,
     filepath: str | None = None,
+    pos: int | None = None,
 ) -> int:
     """Infer year for dates without explicit year.
 
     Priority:
     1. --as-of option
-    2. Year from document content
+    2. Year from document content (nearest to `pos` when given -- a global
+       first-match can pick up an unrelated year, e.g. "vs. 2025 crop year")
     3. Year from filename (YYYY-MM-DD pattern)
     4. Fallback: current year
     """
@@ -280,9 +288,23 @@ def infer_year(
         return candidate
 
     # Search document for a 4-digit year (2020-2039)
-    year_match = re.search(r"(?:^|\D)(20[2-3]\d)(?:\D|$)", content)
-    if year_match:
-        return int(year_match.group(1))
+    year_pat = re.compile(r"(?:^|\D)(20[2-3]\d)(?:\D|$)")
+    if pos is not None:
+        # Only trust a year mentioned near this specific date.
+        window_start = max(0, pos - 200)
+        window = content[window_start : pos + 200]
+        nearest_year: int | None = None
+        nearest_dist: int | None = None
+        for ym in year_pat.finditer(window):
+            dist = abs(window_start + ym.start(1) - pos)
+            if nearest_dist is None or dist < nearest_dist:
+                nearest_year, nearest_dist = int(ym.group(1)), dist
+        if nearest_year is not None:
+            return nearest_year
+    else:
+        year_match = year_pat.search(content)
+        if year_match:
+            return int(year_match.group(1))
 
     # Search filename for YYYY-MM-DD pattern
     if filepath:
@@ -365,7 +387,7 @@ def check_dates(
         if re.search(r"\d{4}\s*$", before):
             continue
 
-        year = infer_year(month, int(day_str), as_of, content, filepath)
+        year = infer_year(month, int(day_str), as_of, content, filepath, pos=m.start())
         try:
             d = date(year, month, int(day_str))
         except ValueError:
@@ -397,7 +419,7 @@ def check_dates(
         day_val = int(m.group(2))
         weekday_char = m.group(3)
 
-        year = infer_year(month_val, day_val, as_of, content, filepath)
+        year = infer_year(month_val, day_val, as_of, content, filepath, pos=m.start())
         try:
             d = date(year, month_val, day_val)
         except ValueError:
@@ -429,7 +451,7 @@ def check_dates(
         day_val = int(m.group(2))
         weekday_char = m.group(3)
 
-        year = infer_year(month_val, day_val, as_of, content, filepath)
+        year = infer_year(month_val, day_val, as_of, content, filepath, pos=m.start())
         try:
             d = date(year, month_val, day_val)
         except ValueError:
@@ -480,6 +502,31 @@ ALLOCATION_TABLE_KEYWORDS: list[str] = [
 ]
 
 
+# Markdown table separator row, e.g. "|-------|------|" or ":---|---:"
+_TABLE_SEPARATOR = re.compile(r"^\|?[\s:|-]+\|?$")
+
+
+def _is_table_separator(line: str) -> bool:
+    return bool(_TABLE_SEPARATOR.match(line)) and "-" in line
+
+
+def _is_allocation_table_header(header_line: str) -> bool:
+    """Check whether a table header row has an allocation/weight column.
+
+    A keyword must match a whole header cell (after stripping emphasis, a
+    trailing "(%)"-style suffix, and "%" signs), not merely appear as a
+    substring -- a "Sharpe Ratio" or "Hedge Ratio" column is not an
+    allocation column.
+    """
+    for cell in header_line.split("|"):
+        cell_norm = cell.strip().strip("*").strip().lower()
+        cell_norm = re.sub(r"[（(][^）)]*[）)]$", "", cell_norm).strip()
+        cell_norm = cell_norm.rstrip("%％").strip()
+        if any(cell_norm == kw.lower() for kw in ALLOCATION_TABLE_KEYWORDS):
+            return True
+    return False
+
+
 def find_allocation_sections(content: str) -> list[str]:
     """Find sections that are allocation-related."""
     sections: list[str] = []
@@ -514,10 +561,25 @@ def find_allocation_sections(content: str) -> list[str]:
             in_table = True
             table_lines = [stripped]
         elif in_table and "|" in stripped:
-            table_lines.append(stripped)
+            # A separator row that is not directly under the current header
+            # marks an adjacent table (no blank line between): the previous
+            # line is the new table's header. Split so the second table is
+            # checked against its own header keywords.
+            if (
+                _is_table_separator(stripped)
+                and len(table_lines) >= 2
+                and not _is_table_separator(table_lines[-1])
+            ):
+                new_header = table_lines.pop()
+                if _is_allocation_table_header(header_line):
+                    sections.append("\n".join(table_lines))
+                header_line = new_header
+                table_lines = [new_header, stripped]
+            else:
+                table_lines.append(stripped)
         else:
             if in_table and table_lines:
-                if any(kw.lower() in header_line.lower() for kw in ALLOCATION_TABLE_KEYWORDS):
+                if _is_allocation_table_header(header_line):
                     sections.append("\n".join(table_lines))
                 in_table = False
                 table_lines = []
@@ -525,7 +587,7 @@ def find_allocation_sections(content: str) -> list[str]:
 
     # Handle table at end of content
     if in_table and table_lines:
-        if any(kw.lower() in header_line.lower() for kw in ALLOCATION_TABLE_KEYWORDS):
+        if _is_allocation_table_header(header_line):
             sections.append("\n".join(table_lines))
 
     return sections
@@ -548,8 +610,10 @@ def extract_percentage_values(
     normalized = normalized.replace("\u2013", "-")  # en-dash -> -
     normalized = normalized.replace("\u2014", "-")  # em-dash -> -
 
-    # Range pattern: "50-55%" or "50~55%"
-    range_pat = re.compile(r"(\d+(?:\.\d+)?)\s*[-~]\s*(\d+(?:\.\d+)?)\s*%")
+    # Range pattern: "50-55%", "50~55%", or dual-percent "50%~55%".
+    # [ \t] (not \s) so a range is never stitched together across lines
+    # (e.g. two adjacent "- 50%\n- 30%" bullet items).
+    range_pat = re.compile(r"(\d+(?:\.\d+)?)[ \t]*%?[ \t]*[-~][ \t]*(\d+(?:\.\d+)?)[ \t]*%")
     # Single value: "50%"
     single_pat = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
@@ -766,8 +830,19 @@ def main() -> None:
         print(f"Error: File not found: {args.file}", file=sys.stderr)
         sys.exit(1)
 
-    with open(args.file, encoding="utf-8") as f:
-        content = f.read()
+    try:
+        with open(args.file, encoding="utf-8") as f:
+            content = f.read()
+    except UnicodeDecodeError:
+        # Advisory mode: degrade to a best-effort decode and still produce a
+        # report rather than crashing before anything is written.
+        print(
+            f"Warning: {args.file} is not valid UTF-8; re-reading with "
+            "replacement characters",
+            file=sys.stderr,
+        )
+        with open(args.file, encoding="utf-8", errors="replace") as f:
+            content = f.read()
 
     checks = [c.strip() for c in args.checks.split(",")] if args.checks else None
     as_of_date: date | None = None

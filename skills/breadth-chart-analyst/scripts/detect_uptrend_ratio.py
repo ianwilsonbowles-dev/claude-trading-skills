@@ -6,7 +6,7 @@ Automatically detects the current value, color (GREEN/RED), and trend direction
 from US Stock Market Uptrend Ratio charts using OpenCV image processing.
 
 This script analyzes chart images to:
-1. Calibrate Y-axis using orange reference lines (0.40 upper, 0.10 lower)
+1. Calibrate Y-axis using orange reference lines (0.37 upper, 0.10 lower)
 2. Detect the rightmost filled area (GREEN = uptrend, RED = downtrend)
 3. Find the top edge of the filled area to get the current percentage
 4. Determine trend direction from recent data points
@@ -51,7 +51,7 @@ class UptrendRatioDetector:
     The chart has:
     - GREEN filled area: Stocks in uptrend (above their moving average)
     - RED filled area: Stocks in downtrend (below their moving average)
-    - Orange dashed lines: Reference at 0.40 (40%) upper and 0.10 (10%) lower
+    - Orange dashed lines: Reference at 0.37 (37%) upper and 0.10 (10%) lower
     """
 
     # Reference values for Y-axis calibration
@@ -228,7 +228,7 @@ class UptrendRatioDetector:
 
     def _detect_reference_lines(self) -> tuple[bool, bool]:
         """
-        Detect the orange reference lines (40% and 10%) for Y-axis calibration.
+        Detect the orange reference lines (37% and 10%) for Y-axis calibration.
 
         Returns:
             Tuple of (upper_detected, lower_detected)
@@ -239,7 +239,7 @@ class UptrendRatioDetector:
             self.debug_info["orange_mask"] = orange_mask
 
         # Find both reference lines
-        # Upper line (40%) should be in upper half of image
+        # Upper line (37%) should be in upper half of image
         # Lower line (10%) should be in lower half of image
         mid_y = self.height // 2
 
@@ -290,7 +290,7 @@ class UptrendRatioDetector:
         Calibrate Y-axis using detected reference lines.
 
         The Y-axis is inverted in images (0 at top), so:
-        - Upper line (0.40) should be at lower Y pixel value (higher in image)
+        - Upper line (0.37) should be at lower Y pixel value (higher in image)
         - Lower line (0.10) should be at higher Y pixel value (lower in image)
 
         Returns:
@@ -307,7 +307,7 @@ class UptrendRatioDetector:
             chart_range = chart_bottom - chart_top
 
             if not upper_detected:
-                # 40% line should be ~20% from top of chart area (since range is 0-50%)
+                # 37% line should be ~20% from top of chart area (since range is 0-50%)
                 self.upper_ref_y = chart_top + int(chart_range * 0.20)
 
             if not lower_detected:
@@ -326,7 +326,7 @@ class UptrendRatioDetector:
             return False
 
         pixel_diff = self.lower_ref_y - self.upper_ref_y
-        value_diff = self.LOWER_REFERENCE - self.UPPER_REFERENCE  # 0.10 - 0.40 = -0.30
+        value_diff = self.LOWER_REFERENCE - self.UPPER_REFERENCE  # 0.10 - 0.37 = -0.27
 
         if pixel_diff == 0:
             self.calibration_success = False
@@ -387,16 +387,30 @@ class UptrendRatioDetector:
         # FIX (Issue #5b): Lower threshold from 10 to 3 pixels to detect thin lines
         # Real case: 6px GREEN (true rightmost) was excluded, 29px RED (older data) was selected
         colored_cols = []
+        thin_cols = []  # Columns with only 1-2 pixels (anti-aliased slivers)
         for col in range(self.width - 1, max(0, self.width - 150), -1):
             col_pixels = np.sum(combined_mask[:, col] > 0)
             if col_pixels >= 3:  # At least 3 pixels of colored data (lowered from 10)
                 colored_cols.append(col)
+            elif col_pixels >= 1:
+                thin_cols.append(col)
 
         # Select the absolute rightmost column (maximum index)
         if colored_cols:
             rightmost_col = max(colored_cols)
             self.debug_info["colored_cols_found"] = len(colored_cols)
             self.debug_info["colored_cols_range"] = (min(colored_cols), max(colored_cols))
+            # Flag when a thinner (1-2px) column exists further right: the selected
+            # column may be reporting slightly older data than the true right edge
+            if thin_cols and max(thin_cols) > rightmost_col:
+                self.debug_info["thin_cols_right_of_selected"] = max(thin_cols)
+        elif thin_cols:
+            # Fall back to the true rightmost column with ANY colored pixel
+            # rather than an arbitrary fixed-offset position
+            rightmost_col = max(thin_cols)
+            self.debug_info["colored_cols_found"] = len(thin_cols)
+            self.debug_info["colored_cols_range"] = (min(thin_cols), max(thin_cols))
+            self.debug_info["thin_column_fallback"] = True
         else:
             # Fallback: use last 5% of width
             rightmost_col = int(self.width * 0.95)
@@ -447,10 +461,16 @@ class UptrendRatioDetector:
         self.debug_info["bottom_edge_y"] = bottom_edge_y
 
         # Convert pixel position to value
-        value = self._pixel_to_value(top_edge_y)
+        raw_value = self._pixel_to_value(top_edge_y)
 
         # Clamp to reasonable range (0-0.55 for Uptrend Ratio)
-        value = max(0.0, min(0.55, value))
+        value = max(0.0, min(0.55, raw_value))
+
+        # Flag when clamping actually changed the value: the raw computation was
+        # out of range (bad calibration?), so the reported boundary value is suspect
+        if abs(value - raw_value) > 0.005:
+            self.debug_info["clamped"] = True
+            self.debug_info["raw_value"] = raw_value
 
         self.debug_info["detected_value"] = value
 
@@ -533,13 +553,14 @@ class UptrendRatioDetector:
 
         confidence_score = 0
 
+        # Use cached result to avoid re-computation and side effects
+        upper_detected, lower_detected = self._ref_lines_detected
+
         # Check calibration quality
         if self.calibration_success:
             confidence_score += 2
 
             # Extra point if both reference lines were detected (not estimated)
-            # Use cached result to avoid re-computation and side effects
-            upper_detected, lower_detected = self._ref_lines_detected
             if upper_detected and lower_detected:
                 confidence_score += 1
 
@@ -547,14 +568,16 @@ class UptrendRatioDetector:
         if 0.05 <= self._current_value <= 0.50:
             confidence_score += 1
 
-        # Check pixel count
+        # Check pixel count, normalized by image height so confidence reflects
+        # fill density rather than image resolution
         green_count = self.debug_info.get("green_pixel_count_right", 0)
         red_count = self.debug_info.get("red_pixel_count_right", 0)
         total_count = green_count + red_count
+        fill_fraction = total_count / float(self.height) if self.height else 0.0
 
-        if total_count > 1000:
+        if fill_fraction > 0.5:
             confidence_score += 2
-        elif total_count > 200:
+        elif fill_fraction > 0.1:
             confidence_score += 1
 
         # Check color clarity
@@ -562,6 +585,17 @@ class UptrendRatioDetector:
             ratio = max(green_count, red_count) / min(green_count, red_count)
             if ratio > 5:  # Clear color dominance
                 confidence_score += 1
+
+        # Cap below HIGH when the Y-axis was calibrated from estimated (not
+        # detected) reference lines: the value came from a guessed axis and
+        # must not be reported with full authority
+        if not (upper_detected and lower_detected):
+            confidence_score = min(confidence_score, 4)
+
+        # Reduce confidence if the raw value was out of range and got clamped
+        # to a boundary (likely bad calibration)
+        if self.debug_info.get("clamped"):
+            confidence_score -= 2
 
         # Map score to confidence level
         if confidence_score >= 5:

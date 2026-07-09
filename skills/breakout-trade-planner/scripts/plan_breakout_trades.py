@@ -14,6 +14,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # Add scripts dir to path for sibling imports
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -37,7 +38,9 @@ from risk_calculator import (
 )
 
 ACCEPTED_INPUT_VERSIONS = {"1.0"}
-MAX_RISK_PCT = 8.0
+MAX_RISK_PCT = 8.0  # default for --max-risk-pct
+MAX_INPUT_AGE_MINUTES = 60.0  # default for --max-input-age-minutes
+MARKET_TZ = ZoneInfo("America/Chicago")
 
 
 def load_input(path: str) -> dict:
@@ -67,6 +70,18 @@ def load_exposure(path: str | None) -> dict:
         with open(path) as f:
             return json.load(f)
     return {"sector_exposure": {}, "open_risk_pct": 0.0}
+
+
+def _input_age_minutes(generated_at) -> float | None:
+    """Age of the screener input in minutes, or None if unknown/unparseable."""
+    if not generated_at:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(generated_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    now = datetime.now(ts.tzinfo) if ts.tzinfo else datetime.now()
+    return (now - ts).total_seconds() / 60.0
 
 
 REQUIRED_FIELDS = ["symbol", "sector", "price", "composite_score", "execution_state", "valid_vcp"]
@@ -172,7 +187,7 @@ def process_candidate(
         plan_eligible = (
             valid_vcp
             and rating_band in ("textbook", "strong", "good")
-            and risk_pct_worst <= MAX_RISK_PCT
+            and risk_pct_worst <= args.max_risk_pct
         )
 
         if not plan_eligible:
@@ -184,8 +199,8 @@ def process_candidate(
                 reasons.append("valid_vcp=False")
             if rating_band not in ("textbook", "strong", "good"):
                 reasons.append(f"rating_band={rating_band}")
-            if risk_pct_worst > MAX_RISK_PCT:
-                reasons.append(f"risk_pct_worst={risk_pct_worst}%>{MAX_RISK_PCT}%")
+            if risk_pct_worst > args.max_risk_pct:
+                reasons.append(f"risk_pct_worst={risk_pct_worst}%>{args.max_risk_pct}%")
             return _reject(symbol, "; ".join(reasons))
 
         return _build_actionable(
@@ -213,7 +228,7 @@ def process_candidate(
         plan_eligible = (
             valid_vcp
             and rating_band in ("textbook", "strong", "good")
-            and risk_pct_worst <= MAX_RISK_PCT
+            and risk_pct_worst <= args.max_risk_pct
             and breakout_volume
             and distance <= args.max_chase_pct
             and current_price <= worst_entry
@@ -236,8 +251,8 @@ def process_candidate(
             reasons.append(f"distance={distance}%>{args.max_chase_pct}%")
         if current_price > worst_entry:
             reasons.append(f"price={current_price}>worst_entry={worst_entry}")
-        if risk_pct_worst > MAX_RISK_PCT:
-            reasons.append(f"risk_pct_worst={risk_pct_worst}%>{MAX_RISK_PCT}%")
+        if risk_pct_worst > args.max_risk_pct:
+            reasons.append(f"risk_pct_worst={risk_pct_worst}%>{args.max_risk_pct}%")
         return _reject(symbol, "; ".join(reasons) if reasons else "ineligible Breakout")
 
     # --- Watchlist path ---
@@ -329,8 +344,9 @@ def _build_actionable(
         entry_condition=entry_cond,
     )
 
-    # Valid for today if market is open (weekday), otherwise next trading day
-    today = datetime.now().date()
+    # Valid for today if market is open (weekday), otherwise next trading day.
+    # Use the account's trading timezone, not the host's local clock.
+    today = datetime.now(MARKET_TZ).date()
     if today.weekday() < 5:  # Monday-Friday: valid today
         valid_date = today
     else:  # Weekend: next Monday
@@ -341,7 +357,8 @@ def _build_actionable(
         "plan_type": "pending_breakout",
         "decision_code": "ACTIONABLE_PREBREAKOUT",
         "decision_reason": (
-            f"valid_vcp && state=Pre-breakout && risk_worst={risk_pct_worst}% <= {MAX_RISK_PCT}%"
+            f"valid_vcp && state=Pre-breakout && risk_worst={risk_pct_worst}% <= "
+            f"{args.max_risk_pct}%"
         ),
         "plan_valid_for_session": str(valid_date),
         "trade_plan": {
@@ -411,6 +428,34 @@ def generate_plans(data: dict, args: argparse.Namespace) -> dict:
     cumulative_risk_pct = exposure.get("open_risk_pct", 0.0)
     sector_tracker: dict[str, float] = {}
 
+    # Freshness gate: screener prices are used as "current" for Breakout
+    # revalidation checks. Flag (not reject) stale/unknown-age input.
+    screener_generated_at = _get_nested(data, "metadata.generated_at")
+    input_age_min = _input_age_minutes(screener_generated_at)
+    if input_age_min is None:
+        warnings.append(
+            {
+                "symbol": None,
+                "code": "STALE_INPUT",
+                "message": (
+                    "screener generated_at missing/unparseable — input freshness unknown; "
+                    "Breakout current_price checks may use stale prices"
+                ),
+            }
+        )
+    elif input_age_min > args.max_input_age_minutes:
+        warnings.append(
+            {
+                "symbol": None,
+                "code": "STALE_INPUT",
+                "message": (
+                    f"screener input is {input_age_min:.0f} min old "
+                    f"(max {args.max_input_age_minutes:.0f}) — Breakout current_price "
+                    "checks may use stale prices; revalidate live before acting"
+                ),
+            }
+        )
+
     for result in results_sorted:
         is_valid, warns = validate_result(result)
         if not is_valid:
@@ -453,6 +498,8 @@ def generate_plans(data: dict, args: argparse.Namespace) -> dict:
             "max_position_pct": args.max_position_pct,
             "max_sector_pct": args.max_sector_pct,
             "max_portfolio_heat_pct": args.max_portfolio_heat_pct,
+            "max_risk_pct": args.max_risk_pct,
+            "max_input_age_minutes": args.max_input_age_minutes,
             "target_r_multiple": args.target_r_multiple,
             "stop_buffer_pct": args.stop_buffer_pct,
             "max_chase_pct": args.max_chase_pct,
@@ -461,7 +508,8 @@ def generate_plans(data: dict, args: argparse.Namespace) -> dict:
         },
         "input_metadata": {
             "source_file": args.input,
-            "screener_generated_at": _get_nested(data, "metadata.generated_at"),
+            "screener_generated_at": screener_generated_at,
+            "input_age_minutes": round(input_age_min, 1) if input_age_min is not None else None,
             "candidates_in_file": len(data["results"]),
             "screener_total_candidates": _get_nested(data, "summary.total"),
             "input_scope": "top_n_only",
@@ -565,9 +613,24 @@ def main():
     parser.add_argument("--stop-buffer-pct", type=float, default=1.0)
     parser.add_argument("--max-chase-pct", type=float, default=2.0)
     parser.add_argument("--pivot-buffer-pct", type=float, default=0.1)
+    parser.add_argument(
+        "--max-risk-pct",
+        type=float,
+        default=MAX_RISK_PCT,
+        help="Max worst-case risk %% per trade for actionable/revalidation gating",
+    )
+    parser.add_argument(
+        "--max-input-age-minutes",
+        type=float,
+        default=MAX_INPUT_AGE_MINUTES,
+        help="Flag STALE_INPUT warning if screener JSON is older than this",
+    )
     parser.add_argument("--current-exposure-json", default=None)
     parser.add_argument("--output-dir", default="reports/")
     args = parser.parse_args()
+
+    if args.account_size <= 0:
+        parser.error(f"--account-size must be positive, got {args.account_size}")
 
     data = load_input(args.input)
     plans = generate_plans(data, args)

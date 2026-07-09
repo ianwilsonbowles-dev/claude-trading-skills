@@ -53,6 +53,29 @@ class TestBuildPrePlaceTemplate:
                 take_profit=110.0,
             )
 
+    def test_negative_stop_loss_raises(self):
+        with pytest.raises(ValueError, match="all prices must be positive"):
+            build_pre_place_template(
+                symbol="X",
+                qty=10,
+                signal_entry=10.0,
+                worst_entry=10.2,
+                stop_loss=-5.0,
+                take_profit=12.0,
+            )
+
+    def test_worst_entry_below_signal_entry_raises(self):
+        # limit price below its own stop trigger — broken bracket
+        with pytest.raises(ValueError, match="worst_entry.*must be >= signal_entry"):
+            build_pre_place_template(
+                symbol="X",
+                qty=10,
+                signal_entry=102.0,
+                worst_entry=100.0,
+                stop_loss=95.0,
+                take_profit=110.0,
+            )
+
     def test_take_profit_below_worst_raises(self):
         with pytest.raises(ValueError, match="take_profit.*must be above"):
             build_pre_place_template(

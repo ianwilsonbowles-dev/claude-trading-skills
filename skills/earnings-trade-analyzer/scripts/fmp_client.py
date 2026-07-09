@@ -184,7 +184,18 @@ class FMPClient:
 
             if response.status_code == 200:
                 self.retry_count = 0
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as e:
+                    # Non-JSON 200 (e.g. CDN/WAF maintenance page) — treat as
+                    # a failed request instead of crashing on JSONDecodeError.
+                    self._last_error = f"non-JSON 200 response: {e}"
+                    if not quiet:
+                        print(
+                            f"ERROR: API returned non-JSON 200 response: {e}",
+                            file=sys.stderr,
+                        )
+                    return None
             elif response.status_code == 429:
                 self.retry_count += 1
                 if self.retry_count <= self.max_retries:
@@ -333,7 +344,9 @@ class FMPClient:
             f"{self.BASE_URL}/earning_calendar", {"from": from_date, "to": to_date}
         )
         data = self._rate_limited_get(url, params)
-        if data:
+        if data is not None:
+            # Cache empty lists too: [] is a valid "no earnings in range"
+            # response, and re-fetching it repeatedly burns the call budget.
             self.cache[cache_key] = data
         return data
 
@@ -368,6 +381,18 @@ class FMPClient:
                     # "symbol" is still returned under the requested symbol.
                     self.cache[cache_key] = profile
                     results[profile.get("symbol", symbol)] = profile
+            elif data is not None:
+                # Legitimate empty response (no profile for this symbol) —
+                # cache a sentinel so repeated runs don't re-spend budget on it.
+                self.cache[cache_key] = None
+
+        missing = [s for s in symbols if s not in results]
+        if missing:
+            preview = ", ".join(missing[:10]) + ("..." if len(missing) > 10 else "")
+            print(
+                f"WARNING: No profile returned for {len(missing)} symbol(s): {preview}",
+                file=sys.stderr,
+            )
         return results
 
     def get_historical_prices(self, symbol: str, days: int = 250) -> Optional[list[dict]]:

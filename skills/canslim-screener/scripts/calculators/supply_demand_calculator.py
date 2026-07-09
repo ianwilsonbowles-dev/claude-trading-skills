@@ -78,15 +78,21 @@ def calculate_supply_demand(historical_prices: dict) -> dict:
             "quality_warning": "Less than 60 days of historical data available",
         }
 
-    # Analyze last 60 days (prices are typically newest first, so take first 60)
-    analysis_period = prices[:60]
+    # Analyze last 60 days. Sort by date (oldest first) rather than trusting
+    # the API ordering convention - a wrong-order feed would otherwise select a
+    # stale window and flip up-days/down-days, inverting the signal.
+    try:
+        prices_sorted = sorted(prices, key=lambda day: day.get("date") or "")
+    except TypeError:
+        prices_sorted = list(prices)
+    analysis_period = prices_sorted[-60:]
 
     # Classify days as up or down
     up_days = []
     down_days = []
     previous_close = None
 
-    for day in reversed(analysis_period):  # Process chronologically
+    for day in analysis_period:  # Process chronologically (oldest first)
         current_close = day.get("close")
         current_volume = day.get("volume")
 
@@ -122,9 +128,17 @@ def calculate_supply_demand(historical_prices: dict) -> dict:
     avg_down_volume = sum(down_days) / len(down_days)
 
     # Calculate accumulation/distribution ratio
+    quality_warning = None
     if avg_down_volume == 0:
-        # Edge case: no volume on down days (extremely bullish, but rare)
-        ratio = 5.0  # Cap at 5.0 to avoid infinity
+        # Edge case: no volume on down days - the ratio is mathematically
+        # undefined. Report a 5.0x sentinel (any value >= 2.0 lands in the top
+        # "Strong Accumulation" bucket) and flag it rather than implying a
+        # precise 5.0x reading.
+        ratio = 5.0
+        quality_warning = (
+            "No down-day volume in analysis window - up/down ratio undefined, "
+            "reported as 5.0x sentinel"
+        )
     else:
         ratio = avg_up_volume / avg_down_volume
 
@@ -146,6 +160,7 @@ def calculate_supply_demand(historical_prices: dict) -> dict:
         "up_days_count": len(up_days),
         "down_days_count": len(down_days),
         "interpretation": interpretation,
+        "quality_warning": quality_warning,
     }
 
 
@@ -200,16 +215,20 @@ def interpret_supply_demand(ratio: float, accumulation: bool) -> str:
 
 # Example usage
 if __name__ == "__main__":
-    # Test with sample data
-    sample_data = {
-        "historical": [
-            {"date": "2024-12-10", "close": 150.0, "volume": 80000000},  # up day
-            {"date": "2024-12-09", "close": 148.0, "volume": 50000000},  # down day
-            {"date": "2024-12-06", "close": 149.0, "volume": 75000000},  # up day
-            {"date": "2024-12-05", "close": 147.0, "volume": 45000000},  # down day
-        ]
-        * 15  # Repeat to get 60 days
-    }
+    # Test with sample data: 60 unique dates alternating up (heavy volume) and
+    # down (light volume) days - an accumulation pattern.
+    sample_days = []
+    for i in range(60):
+        month = 10 + (i // 30)
+        day_of_month = (i % 30) + 1
+        if i % 2 == 0:
+            close, volume = 147.0 + (i * 0.05), 45000000  # down day (lower close)
+        else:
+            close, volume = 150.0 + (i * 0.05), 80000000  # up day (higher close)
+        sample_days.append(
+            {"date": f"2024-{month:02d}-{day_of_month:02d}", "close": close, "volume": volume}
+        )
+    sample_data = {"historical": sample_days}
 
     result = calculate_supply_demand(sample_data)
 

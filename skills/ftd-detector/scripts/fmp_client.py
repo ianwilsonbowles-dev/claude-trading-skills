@@ -126,6 +126,14 @@ class FMPClient:
 
     _ENDPOINT_FAILURE_THRESHOLD = 3  # disable endpoint after N consecutive failures
 
+    # Quotes are real-time: re-fetch after this many seconds instead of
+    # serving a same-run stale price from the in-process cache.
+    QUOTE_CACHE_TTL = 60.0
+    # Freshness warnings (non-rejecting: weekends/holidays legitimately
+    # leave the last session a few days back)
+    _QUOTE_STALE_AFTER_S = 4 * 86400
+    _HIST_STALE_AFTER_DAYS = 7
+
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.getenv("FMP_API_KEY")
         if not self.api_key:
@@ -136,6 +144,8 @@ class FMPClient:
         self.session = requests.Session()
         self.session.headers.update({"apikey": self.api_key})
         self.cache = {}
+        # Fetch times for quote cache entries (TTL-based invalidation)
+        self._quote_cache_times: dict[str, float] = {}
         self.last_call_time = 0
         self.rate_limit_reached = False
         self.retry_count = 0
@@ -171,7 +181,18 @@ class FMPClient:
 
             if response.status_code == 200:
                 self.retry_count = 0
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as e:
+                    # Non-JSON 200 (e.g. CDN/WAF maintenance page) — treat as
+                    # a failed request instead of crashing on JSONDecodeError.
+                    self._last_error = f"non-JSON 200 response: {e}"
+                    if not quiet:
+                        print(
+                            f"ERROR: API returned non-JSON 200 response: {e}",
+                            file=sys.stderr,
+                        )
+                    return None
             elif response.status_code == 429:
                 self.retry_count += 1
                 if self.retry_count <= self.max_retries:
@@ -254,6 +275,30 @@ class FMPClient:
                 ):
                     valid = False
                     shape_issue = f"requested symbol '{symbols_str}' not in response"
+                elif not is_single:
+                    # Batch request: a response missing some requested symbols
+                    # (transient API glitch) must not be silently accepted as
+                    # complete. Retry via fallback; on the last endpoint accept
+                    # the partial batch but warn rather than drop the good rows.
+                    requested = {
+                        s.strip().replace("-", ".") for s in symbols_str.split(",") if s.strip()
+                    }
+                    returned = {
+                        q.get("symbol", "").replace("-", ".")
+                        for q in data
+                        if isinstance(q, dict)
+                    }
+                    missing = sorted(requested - returned)
+                    if missing:
+                        if is_last:
+                            print(
+                                f"WARNING: batch quote response missing "
+                                f"{len(missing)} symbol(s): {', '.join(missing)}",
+                                file=sys.stderr,
+                            )
+                        else:
+                            valid = False
+                            shape_issue = f"batch missing symbol(s): {', '.join(missing)}"
 
             if endpoint_key == "historical":
                 if not isinstance(data, dict):
@@ -310,15 +355,59 @@ class FMPClient:
         if failures >= self._ENDPOINT_FAILURE_THRESHOLD:
             self._disabled_endpoints.add(base_url)
 
+    def _warn_if_stale_quote(self, symbols: str, data) -> None:
+        """Freshness check: warn (don't reject) when a quote's exchange
+        timestamp is old enough that FMP is likely serving a cached snapshot
+        rather than the current session. Threshold covers a long weekend."""
+        if not isinstance(data, list):
+            return
+        now = time.time()
+        for q in data:
+            if not isinstance(q, dict):
+                continue
+            ts = q.get("timestamp")
+            if isinstance(ts, (int, float)) and ts > 0 and now - ts > self._QUOTE_STALE_AFTER_S:
+                age_days = (now - ts) / 86400
+                print(
+                    f"WARNING: quote for {q.get('symbol', symbols)} is stale "
+                    f"(~{age_days:.1f} days old); FMP may be serving a cached snapshot",
+                    file=sys.stderr,
+                )
+
+    def _warn_if_stale_historical(self, symbol: str, data) -> None:
+        """Freshness check: warn (don't reject) when the most recent
+        historical bar is older than expected for a live daily series."""
+        if not isinstance(data, dict):
+            return
+        hist = data.get("historical") or []
+        latest = hist[0].get("date") if hist and isinstance(hist[0], dict) else None
+        try:
+            latest_d = date.fromisoformat(str(latest)[:10])
+        except (TypeError, ValueError):
+            return
+        age = (date.today() - latest_d).days
+        if age > self._HIST_STALE_AFTER_DAYS:
+            print(
+                f"WARNING: historical data for {symbol} ends {latest} "
+                f"({age} days ago); series may be stale",
+                file=sys.stderr,
+            )
+
     def get_quote(self, symbols: str) -> Optional[list[dict]]:
         """Fetch real-time quote data for one or more symbols (comma-separated)"""
         cache_key = f"quote_{symbols}"
         if cache_key in self.cache:
-            return self.cache[cache_key]
+            # TTL check: quotes are real-time; a later re-check in the same
+            # run must not silently reuse an earlier (now stale) price.
+            age = time.time() - self._quote_cache_times.get(cache_key, 0)
+            if age < self.QUOTE_CACHE_TTL:
+                return self.cache[cache_key]
 
         data = self._request_with_fallback("quote", symbols)
         if data:
+            self._warn_if_stale_quote(symbols, data)
             self.cache[cache_key] = data
+            self._quote_cache_times[cache_key] = time.time()
         return data
 
     def get_batch_quotes(self, symbols: list[str]) -> dict[str, dict]:
@@ -331,7 +420,24 @@ class FMPClient:
             quotes = self.get_quote(batch_str)
             if quotes:
                 for q in quotes:
-                    results[q["symbol"]] = q
+                    sym = q.get("symbol") if isinstance(q, dict) else None
+                    if not sym:
+                        # Partial/error record mixed into a 200 response —
+                        # skip it instead of crashing the whole batch.
+                        print(
+                            "WARNING: skipping quote entry without 'symbol' field",
+                            file=sys.stderr,
+                        )
+                        continue
+                    results[sym] = q
+
+        missing = [s for s in symbols if s not in results]
+        if missing:
+            preview = ", ".join(missing[:10]) + ("..." if len(missing) > 10 else "")
+            print(
+                f"WARNING: No quote returned for {len(missing)} symbol(s): {preview}",
+                file=sys.stderr,
+            )
         return results
 
     def get_batch_historical(self, symbols: list[str], days: int = 50) -> dict[str, list[dict]]:
@@ -345,14 +451,40 @@ class FMPClient:
 
     def calculate_sma(self, prices: list[float], period: int) -> float:
         """Calculate Simple Moving Average from a list of prices (most recent first)"""
+        if not prices:
+            return 0.0
         if len(prices) < period:
+            # Degraded result: this is a plain average of the available bars,
+            # NOT the requested SMA(period). Warn so callers aren't misled.
+            print(
+                f"WARNING: SMA({period}) requested with only {len(prices)} bars; "
+                "returning plain average of available bars",
+                file=sys.stderr,
+            )
             return sum(prices) / len(prices)
         return sum(prices[:period]) / period
 
     def calculate_ema(self, prices: list[float], period: int) -> float:
         """Calculate Exponential Moving Average from a list of prices (most recent first)"""
+        if not prices:
+            return 0.0
         if len(prices) < period:
+            # Degraded result: plain average, NOT the requested EMA(period).
+            print(
+                f"WARNING: EMA({period}) requested with only {len(prices)} bars; "
+                "returning plain average of available bars",
+                file=sys.stderr,
+            )
             return sum(prices) / len(prices)
+        if len(prices) == period:
+            # Zero smoothing iterations: the seed SMA IS the return value, so
+            # EMA(period) silently equals SMA(period). Warn about the missing
+            # warm-up bars rather than mislabeling a plain average as an EMA.
+            print(
+                f"WARNING: EMA({period}) has no warm-up bars beyond the seed SMA "
+                f"({len(prices)} bars); result equals SMA({period})",
+                file=sys.stderr,
+            )
 
         prices_reversed = prices[::-1]
         sma = sum(prices_reversed[:period]) / period
@@ -380,6 +512,7 @@ class FMPClient:
 
         data = self._request_with_fallback("historical", symbol, {"timeseries": days})
         if data:
+            self._warn_if_stale_historical(symbol, data)
             self.cache[cache_key] = data
         return data
 

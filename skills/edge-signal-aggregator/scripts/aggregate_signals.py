@@ -17,6 +17,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 try:
     import yaml
@@ -204,7 +205,11 @@ def horizon_bucket(horizon: str | None) -> str:
     m = re.match(r"(\d+)\s*([dwmy])$", text)
     if m:
         num, unit = int(m.group(1)), m.group(2)
-        if unit == "d" or (unit == "w" and num <= 12):
+        if unit == "d":
+            if num <= 30:
+                return "short"
+            return "medium" if num <= 180 else "long"
+        if unit == "w" and num <= 12:
             return "short"
         if unit == "w":
             return "medium"
@@ -249,18 +254,31 @@ def normalize_score(score: float | str | None, min_val: float = 0.0, max_val: fl
         return 0.0
 
 
-def calculate_recency_factor(timestamp_str: str | None, recency_config: dict[str, float]) -> float:
+def calculate_recency_factor(timestamp_str: Any, recency_config: dict[str, float]) -> float:
     """Calculate recency adjustment factor based on signal age."""
     if not timestamp_str:
         return recency_config.get("days_7_plus", 0.85)
+
+    if not isinstance(timestamp_str, str):
+        # yaml.safe_load auto-converts unquoted ISO dates into date/datetime
+        # objects; coerce back to string so fresh signals are not silently
+        # treated as stale.
+        if hasattr(timestamp_str, "isoformat"):
+            timestamp_str = timestamp_str.isoformat()
+        else:
+            timestamp_str = str(timestamp_str)
 
     try:
         # Try ISO format first
         if "T" in timestamp_str:
             ts = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=ZoneInfo("America/Chicago"))
         else:
             ts = datetime.strptime(timestamp_str, "%Y-%m-%d")
-            ts = ts.replace(tzinfo=timezone.utc)
+            # Date-only stamps follow the upstream fleet convention
+            # (America/Chicago local time), not UTC.
+            ts = ts.replace(tzinfo=ZoneInfo("America/Chicago"))
 
         now = datetime.now(timezone.utc)
         age_days = (now - ts).days
@@ -480,7 +498,14 @@ def extract_signals_from_institutional(data: list[dict]) -> list[dict]:
 
             score = flow.get("confidence", flow.get("magnitude"))
             if score is None:
-                score = abs(float(flow.get("percent_change", 0.0)))
+                # percent_change is on a 0-100 percentage scale; normalize it
+                # against an explicit domain instead of the magnitude-based
+                # auto-detector (which reads e.g. 1.0 as maximum conviction).
+                try:
+                    pct = abs(float(flow.get("percent_change", 0.0)))
+                except (TypeError, ValueError):
+                    pct = 0.0
+                score = normalize_score(pct, 0.0, 100.0)
 
             signal = {
                 "skill": "institutional_flow_tracker",
@@ -573,6 +598,13 @@ def are_signals_similar(sig_a: dict, sig_b: dict, config: dict) -> bool:
     return ticker_sim >= ticker_threshold or text_sim >= similarity_threshold
 
 
+def signal_similarity(sig_a: dict, sig_b: dict) -> float:
+    """Return the strongest similarity evidence between two signals."""
+    ticker_sim = calculate_ticker_overlap(sig_a.get("tickers", []), sig_b.get("tickers", []))
+    text_sim = calculate_text_similarity(sig_a.get("title", ""), sig_b.get("title", ""))
+    return max(ticker_sim, text_sim)
+
+
 def deduplicate_signals(signals: list[dict], config: dict) -> tuple[list[dict], list[dict]]:
     """
     Deduplicate signals, merging similar ones.
@@ -594,10 +626,12 @@ def deduplicate_signals(signals: list[dict], config: dict) -> tuple[list[dict], 
 
         # Find all signals similar to this one
         duplicates = []
+        pair_similarities = []
         for j, other in enumerate(sorted_signals):
             if j != i and j not in used_indices:
                 if are_signals_similar(sig, other, config):
                     duplicates.append((j, other))
+                    pair_similarities.append(signal_similarity(sig, other))
                     used_indices.add(j)
 
         # Create merged signal
@@ -632,7 +666,7 @@ def deduplicate_signals(signals: list[dict], config: dict) -> tuple[list[dict], 
                 {
                     "merged_into": f"{sig['skill']}:{sig['signal_ref']}",
                     "duplicates_removed": merged_signal["merged_from"],
-                    "similarity_score": 0.90,  # Simplified
+                    "similarity_score": round(max(pair_similarities), 4),
                 }
             )
 
@@ -844,21 +878,21 @@ def calculate_composite_score(signal: dict, config: dict) -> dict:
     max_score = agreement_config.get("max_score", 1.0)
     composite = min(max_score, (base_score + agreement_bonus + merge_bonus) * recency_factor)
 
-    # Confidence breakdown
+    # Confidence breakdown -- an indicative decomposition derived from the
+    # same terms as composite_score (weighted base_score, agreement + merge
+    # bonuses, recency factor), each scaled by its confidence factor weight.
     agreement_weight = confidence_factors.get("multi_skill_agreement", 0.35)
     strength_weight = confidence_factors.get("signal_strength", 0.40)
     recency_weight = confidence_factors.get("recency", 0.25)
 
-    avg_raw_score = sum(c["raw_score"] for c in contributing) / len(contributing)
+    bonus_scale = max(agreement_config.get("three_plus_skills_bonus", 0.20), 1e-9)
 
     confidence_breakdown = {
         "multi_skill_agreement": round(
-            agreement_bonus
-            / max(agreement_config.get("three_plus_skills_bonus", 0.20), 1e-9)
-            * agreement_weight,
+            min(1.0, (agreement_bonus + merge_bonus) / bonus_scale) * agreement_weight,
             2,
         ),
-        "signal_strength": round(avg_raw_score * strength_weight, 2),
+        "signal_strength": round(base_score * strength_weight, 2),
         "recency": round(recency_factor * recency_weight, 2),
     }
 

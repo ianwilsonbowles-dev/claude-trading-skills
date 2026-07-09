@@ -95,7 +95,15 @@ def calculate_volume_trend(daily_prices: list[dict], earnings_date: str) -> dict
             "warning": "Insufficient data for 20-day volume calculation",
         }
 
-    volumes_20 = [daily_prices[i]["volume"] for i in range(start_20, end_20)]
+    volumes_20 = [daily_prices[i].get("volume") for i in range(start_20, end_20)]
+    if any(v is None for v in volumes_20):
+        return {
+            "vol_ratio_20_60": 0.0,
+            "recent_avg_volume": 0,
+            "longer_avg_volume": 0,
+            "score": 0.0,
+            "warning": "Missing volume data in 20-day window",
+        }
     recent_avg = sum(volumes_20) / len(volumes_20)
 
     # Calculate 60-day average volume (most-recent 60 bars)
@@ -111,7 +119,15 @@ def calculate_volume_trend(daily_prices: list[dict], earnings_date: str) -> dict
             "warning": "Insufficient data for 60-day volume calculation",
         }
 
-    volumes_60 = [daily_prices[i]["volume"] for i in range(start_60, end_60)]
+    volumes_60 = [daily_prices[i].get("volume") for i in range(start_60, end_60)]
+    if any(v is None for v in volumes_60):
+        return {
+            "vol_ratio_20_60": 0.0,
+            "recent_avg_volume": int(recent_avg),
+            "longer_avg_volume": 0,
+            "score": 0.0,
+            "warning": "Missing volume data in 60-day window",
+        }
     longer_avg = sum(volumes_60) / len(volumes_60)
 
     if longer_avg == 0:
@@ -132,4 +148,8 @@ def calculate_volume_trend(daily_prices: list[dict], earnings_date: str) -> dict
         "longer_avg_volume": int(longer_avg),
         "score": score,
     }
+    # Scoring thresholds assume true 20-day/60-day averages; flag ratios built
+    # from truncated windows so downstream can treat the score as low-confidence.
+    if (end_20 - start_20) < 20 or (end_60 - start_60) < 60:
+        result["partial_window"] = True
     return result

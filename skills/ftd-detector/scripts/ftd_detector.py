@@ -18,6 +18,7 @@ import argparse
 import os
 import sys
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(__file__))
@@ -26,6 +27,23 @@ from fmp_client import FMPClient
 from post_ftd_monitor import assess_post_ftd_health
 from rally_tracker import get_market_state
 from report_generator import generate_json_report, generate_markdown_report
+
+# Report timestamps follow the market/trader convention (matches other briefs)
+REPORT_TZ = ZoneInfo("America/Chicago")
+
+
+def _safe_fetch(label: str, fetch_fn, *args, **kwargs):
+    """Call an FMP client method, converting any exception into a None result.
+
+    A network/HTTP/JSON error on one fetch should degrade the same way as a
+    falsy API response (the caller already handles None) instead of killing
+    the whole run before any report is generated.
+    """
+    try:
+        return fetch_fn(*args, **kwargs)
+    except Exception as e:
+        print(f"WARN - {label} fetch raised {type(e).__name__}: {e}", file=sys.stderr)
+        return None
 
 
 def parse_arguments():
@@ -56,7 +74,8 @@ def main():
     try:
         client = FMPClient(api_key=args.api_key)
         print("FMP API client initialized")
-    except ValueError as e:
+    except Exception as e:
+        # Any init failure (missing key, config/JSON error, ...) exits cleanly
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -67,9 +86,13 @@ def main():
     print("Step 1: Fetching Market Data")
     print("-" * 70)
 
-    # S&P 500 history (60 trading days)
+    # S&P 500 history — fetch 80 days: the rally_tracker state machine uses
+    # the last 60 trading days; the extra bars cover the 50-day SMA/EMA
+    # power-trend checks and the swing-low high-lookback.
     print("  Fetching S&P 500 history...", end=" ", flush=True)
-    sp500_history_data = client.get_historical_prices("^GSPC", days=80)
+    sp500_history_data = _safe_fetch(
+        "S&P 500 history", client.get_historical_prices, "^GSPC", days=80
+    )
     sp500_history = sp500_history_data.get("historical", []) if sp500_history_data else []
     if sp500_history:
         print(f"OK ({len(sp500_history)} days)")
@@ -78,9 +101,11 @@ def main():
         print("ERROR: Cannot proceed without S&P 500 data", file=sys.stderr)
         sys.exit(1)
 
-    # NASDAQ/QQQ history (60 trading days)
-    print("  Fetching NASDAQ (QQQ) history...", end=" ", flush=True)
-    qqq_history_data = client.get_historical_prices("QQQ", days=80)
+    # NASDAQ leg — QQQ (Nasdaq-100 ETF) is used as a proxy for the NASDAQ
+    # Composite; all NASDAQ output is labeled accordingly. Same 80-day fetch
+    # rationale as the S&P 500 leg above.
+    print("  Fetching NASDAQ (QQQ proxy) history...", end=" ", flush=True)
+    qqq_history_data = _safe_fetch("QQQ history", client.get_historical_prices, "QQQ", days=80)
     qqq_history = qqq_history_data.get("historical", []) if qqq_history_data else []
     if qqq_history:
         print(f"OK ({len(qqq_history)} days)")
@@ -89,7 +114,7 @@ def main():
 
     # S&P 500 quote (for current price)
     print("  Fetching S&P 500 quote...", end=" ", flush=True)
-    sp500_quote_list = client.get_quote("^GSPC")
+    sp500_quote_list = _safe_fetch("S&P 500 quote", client.get_quote, "^GSPC")
     sp500_quote = sp500_quote_list[0] if sp500_quote_list else None
     if sp500_quote:
         print(f"OK (${sp500_quote.get('price', 0):.2f})")
@@ -98,7 +123,7 @@ def main():
 
     # QQQ quote
     print("  Fetching QQQ quote...", end=" ", flush=True)
-    qqq_quote_list = client.get_quote("QQQ")
+    qqq_quote_list = _safe_fetch("QQQ quote", client.get_quote, "QQQ")
     qqq_quote = qqq_quote_list[0] if qqq_quote_list else None
     if qqq_quote:
         print(f"OK (${qqq_quote.get('price', 0):.2f})")
@@ -120,11 +145,14 @@ def main():
     combined = market_state["combined_state"]
 
     print(f"  S&P 500 State: {sp500_state}")
-    print(f"  NASDAQ State:  {nasdaq_state}")
+    print(f"  NASDAQ (QQQ proxy) State: {nasdaq_state}")
     print(f"  Combined:      {combined}")
 
     # Print swing low info if found
-    for label, idx_data in [("S&P 500", market_state["sp500"]), ("NASDAQ", market_state["nasdaq"])]:
+    for label, idx_data in [
+        ("S&P 500", market_state["sp500"]),
+        ("NASDAQ (QQQ proxy)", market_state["nasdaq"]),
+    ]:
         swing = idx_data.get("swing_low")
         if swing:
             print(
@@ -190,16 +218,23 @@ def main():
 
     analysis = {
         "metadata": {
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "generated_at": datetime.now(REPORT_TZ).strftime("%Y-%m-%d %H:%M:%S %Z"),
             "api_calls": client.get_api_stats(),
+            # NOTE: live quotes are intraday and unconfirmed; the state machine
+            # and quality score are computed from daily closes only, so an
+            # intraday run can show a live price the state doesn't yet reflect.
             "index_prices": {
                 "sp500": sp500_quote.get("price", 0)
                 if sp500_quote
                 else (sp500_history[0].get("close", 0) if sp500_history else None),
+                "sp500_source": "live_quote" if sp500_quote else "prior_close",
                 "qqq": qqq_quote.get("price", 0)
                 if qqq_quote
                 else (qqq_history[0].get("close", 0) if qqq_history else None),
+                "qqq_source": "live_quote" if qqq_quote else "prior_close",
+                "note": "state machine uses daily closes only; live quotes are unconfirmed",
             },
+            "nasdaq_data_source": "QQQ (Nasdaq-100 ETF proxy for NASDAQ Composite)",
         },
         "market_state": {
             "combined_state": market_state["combined_state"],
@@ -214,7 +249,7 @@ def main():
         "power_trend": market_state.get("power_trend", {}),
     }
 
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    timestamp = datetime.now(REPORT_TZ).strftime("%Y-%m-%d_%H%M%S")
     json_file = os.path.join(args.output_dir, f"ftd_detector_{timestamp}.json")
     md_file = os.path.join(args.output_dir, f"ftd_detector_{timestamp}.md")
 

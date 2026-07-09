@@ -101,6 +101,8 @@ class BreadthChartDetector:
         self.blue_line_y: Optional[int] = None
         self.y_scale: Optional[float] = None
         self.y_offset: Optional[float] = None
+        # Whether reference lines were actually detected (vs estimated fallback)
+        self._ref_lines_detected: tuple = (False, False)
 
         # Debug info
         self.debug_info: dict[str, Any] = {}
@@ -212,6 +214,7 @@ class BreadthChartDetector:
             True if calibration succeeded, False otherwise
         """
         red_detected, blue_detected = self._detect_reference_lines()
+        self._ref_lines_detected = (red_detected, blue_detected)  # Cache for confidence check
 
         if not red_detected or not blue_detected:
             # Fallback: estimate based on image dimensions
@@ -293,11 +296,14 @@ class BreadthChartDetector:
         else:
             final_y = weighted_y
 
+        # Always record the pixel count so the confidence check can use it
+        # even in non-debug runs
+        self.debug_info[f"{line_name}_pixel_count"] = len(y_coords)
+
         if self.debug:
             self.debug_info[f"{line_name}_weighted_y"] = weighted_y
             self.debug_info[f"{line_name}_mode_y"] = mode_y
             self.debug_info[f"{line_name}_final_y"] = final_y
-            self.debug_info[f"{line_name}_pixel_count"] = len(y_coords)
 
         # Convert to actual value
         value = self._pixel_y_to_value(int(final_y))
@@ -320,6 +326,14 @@ class BreadthChartDetector:
         """Detect the 8-Day MA (orange) line value."""
         orange_mask = self._create_color_mask(self.ORANGE_HSV_LOW, self.ORANGE_HSV_HIGH)
 
+        # The orange range (H 5-25) overlaps the red reference-line range (H 0-10)
+        # at H 5-10; exclude red-masked pixels so anti-aliased edges of the red 0.73
+        # dashed line can't pull the detected 8MA value toward 0.73
+        red_mask = self._create_color_mask(
+            self.RED_HSV_LOW1, self.RED_HSV_HIGH1, self.RED_HSV_LOW2, self.RED_HSV_HIGH2
+        )
+        orange_mask = cv2.bitwise_and(orange_mask, cv2.bitwise_not(red_mask))
+
         if self.debug:
             self.debug_info["orange_mask"] = orange_mask
 
@@ -335,23 +349,11 @@ class BreadthChartDetector:
         if value_200ma is None and value_8ma is None:
             return "failed"
 
-        # Check if reference lines were detected (not estimated)
-        red_detected, blue_detected = (
-            (
-                self.debug_info.get("red_mask") is not None
-                and self._find_horizontal_line_y(
-                    self.debug_info.get("red_mask", np.zeros((1, 1), dtype=np.uint8))
-                )
-                is not None,
-                self.debug_info.get("blue_mask") is not None
-                and self._find_horizontal_line_y(
-                    self.debug_info.get("blue_mask", np.zeros((1, 1), dtype=np.uint8))
-                )
-                is not None,
-            )
-            if self.debug
-            else (self.red_line_y is not None, self.blue_line_y is not None)
-        )
+        # Check if reference lines were detected (not estimated).
+        # Use the flag cached in _calibrate_y_axis: after calibration red_line_y/blue_line_y
+        # are always set (possibly to a fallback estimate), so an `is not None` check here
+        # would report high confidence even for guessed axis bounds.
+        red_detected, blue_detected = self._ref_lines_detected
 
         if not (red_detected and blue_detected):
             base_confidence = "low"
@@ -364,17 +366,19 @@ class BreadthChartDetector:
                 return "medium"
             return "low"
 
-        # Check for reasonable value range
-        if not (0.1 <= value_200ma <= 0.9) or not (0.1 <= value_8ma <= 0.9):
+        # Check for implausible values. Values are clamped to [0, 1] upstream, so a
+        # reading pinned exactly at 0.0 or 1.0 means the raw detection was off-scale.
+        # Genuine extreme readings (e.g. <10% at bear-market lows) are legitimate
+        # signals and must NOT be downgraded.
+        if not (0.0 < value_200ma < 1.0) or not (0.0 < value_8ma < 1.0):
             return "low"
 
-        # Check pixel counts if available
-        if self.debug:
-            green_count = self.debug_info.get("green_pixel_count", 0)
-            orange_count = self.debug_info.get("orange_pixel_count", 0)
-            if green_count < 20 or orange_count < 20:
-                if base_confidence == "high":
-                    return "medium"
+        # Check pixel counts (always recorded, even in non-debug runs)
+        green_count = self.debug_info.get("green_pixel_count", 0)
+        orange_count = self.debug_info.get("orange_pixel_count", 0)
+        if green_count < 20 or orange_count < 20:
+            if base_confidence == "high":
+                return "medium"
 
         return base_confidence
 
@@ -398,9 +402,9 @@ class BreadthChartDetector:
         # Build result
         result = {
             "200ma": value_200ma,
-            "200ma_percent": f"{value_200ma * 100:.1f}%" if value_200ma else None,
+            "200ma_percent": f"{value_200ma * 100:.1f}%" if value_200ma is not None else None,
             "8ma": value_8ma,
-            "8ma_percent": f"{value_8ma * 100:.1f}%" if value_8ma else None,
+            "8ma_percent": f"{value_8ma * 100:.1f}%" if value_8ma is not None else None,
             "confidence": confidence,
             "calibration": {
                 "red_line_y": self.red_line_y,

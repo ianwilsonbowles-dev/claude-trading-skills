@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from candidate_contract import (
     INTERFACE_VERSION,
@@ -144,7 +147,10 @@ def build_strategy_spec(ticket: dict[str, Any], candidate_id: str) -> dict[str, 
     """Build a Phase I-compatible strategy.yaml payload."""
     entry_family = ticket["entry_family"]
 
-    entry_defaults = DEFAULT_ENTRY_BY_FAMILY[entry_family]
+    entry_defaults = DEFAULT_ENTRY_BY_FAMILY.get(entry_family)
+    if entry_defaults is None:
+        allowed = ", ".join(sorted(DEFAULT_ENTRY_BY_FAMILY))
+        raise ExportError(f"unsupported entry_family '{entry_family}' (expected one of: {allowed})")
     entry_overrides = ticket.get("entry", {})
     exit_overrides = ticket.get("exit", {})
 
@@ -245,9 +251,14 @@ def export_candidate(
     if ticket_errors:
         raise ExportError("Ticket validation failed:\n- " + "\n- ".join(ticket_errors))
 
-    resolved_candidate_id = (candidate_id or ticket["id"]).strip()
+    resolved_candidate_id = str(candidate_id or ticket["id"]).strip()
     if not resolved_candidate_id:
         raise ExportError("candidate_id must not be empty")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", resolved_candidate_id):
+        raise ExportError(
+            "candidate_id must contain only letters, digits, '_' or '-' "
+            f"(no path separators): {resolved_candidate_id!r}"
+        )
 
     spec = build_strategy_spec(ticket, resolved_candidate_id)
     contract_errors = validate_interface_contract(
@@ -278,10 +289,24 @@ def export_candidate(
 
     if not dry_run:
         candidate_dir.mkdir(parents=True, exist_ok=True)
-        write_yaml(strategy_path, spec)
-        metadata_path.write_text(
-            json.dumps(metadata, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"
-        )
+        if force:
+            write_yaml(strategy_path, spec)
+            metadata_path.write_text(
+                json.dumps(metadata, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"
+            )
+        else:
+            # Exclusive create closes the exists()->write race window so a
+            # concurrent export fails loudly instead of silently clobbering.
+            try:
+                with strategy_path.open("x", encoding="utf-8") as fh:
+                    fh.write(yaml.safe_dump(spec, sort_keys=False, allow_unicode=False))
+                with metadata_path.open("x", encoding="utf-8") as fh:
+                    fh.write(json.dumps(metadata, indent=2, ensure_ascii=True) + "\n")
+            except FileExistsError as exc:
+                raise ExportError(
+                    f"candidate artifacts already exist: {candidate_dir} "
+                    "(use --force to overwrite)"
+                ) from exc
 
     return spec, metadata, candidate_dir
 
@@ -329,6 +354,9 @@ def main() -> int:
         )
     except (ExportError, ValueError) as exc:
         print(f"[ERROR] {exc}")
+        return 1
+    except Exception as exc:  # defensive CLI boundary (bad YAML, IO errors, ...)
+        print(f"[ERROR] unexpected {type(exc).__name__}: {exc}")
         return 1
 
     print(f"[OK] Candidate id: {spec['id']}")

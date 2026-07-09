@@ -229,6 +229,20 @@ def export_draft(
 # ---------------------------------------------------------------------------
 
 
+def _round_threshold(match: re.Match) -> str:
+    """Round a decimal threshold half-up, keeping values that would round to 0.
+
+    Built-in round() uses banker's rounding (2.5 -> 2), which can loosen or
+    tighten a filter unpredictably, and rounding a sub-0.5 threshold to 0
+    would turn a filter like 'x > 0.05' into a no-op 'x > 0'.
+    """
+    original = match.group(0)
+    rounded = int(float(original) + 0.5)  # half-up; pattern matches unsigned numbers only
+    if rounded == 0:
+        return original
+    return str(rounded)
+
+
 def apply_revisions(draft: dict[str, Any], instructions: list[str]) -> dict[str, Any]:
     """Apply heuristic revisions based on reviewer instructions."""
     revised = deepcopy(draft)
@@ -248,13 +262,7 @@ def apply_revisions(draft: dict[str, Any], instructions: list[str]) -> dict[str,
         elif "round precise thresholds" in lower:
             rounded: list[str] = []
             for cond in conditions:
-                rounded.append(
-                    re.sub(
-                        r"(\d+)\.(\d+)",
-                        lambda m: str(round(float(m.group(0)))),
-                        cond,
-                    )
-                )
+                rounded.append(re.sub(r"(\d+)\.(\d+)", _round_threshold, cond))
             conditions = rounded
 
     entry["conditions"] = conditions
@@ -333,8 +341,25 @@ def run_review_loop(
                 next_drafts[draft_id] = (draft_data, file_path)
                 continue
 
-            verdict = review.get("verdict", "REJECT")
-            confidence = int(review.get("confidence_score", 0))
+            verdict = review.get("verdict")
+            if verdict is None:
+                # Schema drift from the reviewer should be visible, not a silent REJECT.
+                print(
+                    f"[WARN] review for draft '{draft_id}' has no 'verdict' key; "
+                    "treating as REJECT",
+                    file=sys.stderr,
+                )
+                verdict = "REJECT"
+            raw_confidence = review.get("confidence_score", 0)
+            try:
+                confidence = int(round(float(raw_confidence)))
+            except (TypeError, ValueError):
+                print(
+                    f"[WARN] review for draft '{draft_id}' has non-numeric "
+                    f"confidence_score {raw_confidence!r}; defaulting to 0",
+                    file=sys.stderr,
+                )
+                confidence = 0
 
             if verdict == "PASS":
                 result.passed.append(
@@ -656,6 +681,7 @@ def main() -> int:
         # --- export stage ---
         exported: list[str] = []
         skipped: list[str] = []
+        export_errors: dict[str, str] = {}
 
         if not args.dry_run:
             strategies_dir = output_dir / "strategies"
@@ -668,13 +694,23 @@ def main() -> int:
                     continue
 
                 if should_export(draft_data, exportable_families):
-                    ticket_id = export_draft(
-                        draft=draft_data,
-                        draft_path=td.file_path,
-                        strategies_dir=strategies_dir,
-                        exportable_tickets_dir=exportable_tickets_dir,
-                        dry_run=False,
-                    )
+                    # One failing export must not abort the remaining
+                    # passed drafts; record the error per draft instead.
+                    try:
+                        ticket_id = export_draft(
+                            draft=draft_data,
+                            draft_path=td.file_path,
+                            strategies_dir=strategies_dir,
+                            exportable_tickets_dir=exportable_tickets_dir,
+                            dry_run=False,
+                        )
+                    except EdgePipelineError as exc:
+                        export_errors[td.draft_id] = str(exc)
+                        print(
+                            f"[WARN] export failed for draft '{td.draft_id}': {exc}",
+                            file=sys.stderr,
+                        )
+                        continue
                     if ticket_id:
                         exported.append(ticket_id)
                 else:
@@ -693,6 +729,7 @@ def main() -> int:
             "status": "completed" if not args.dry_run else "skipped_dry_run",
             "exported": exported,
             "skipped_not_eligible": skipped,
+            "errors": export_errors,
         }
 
         manifest["status"] = "completed"

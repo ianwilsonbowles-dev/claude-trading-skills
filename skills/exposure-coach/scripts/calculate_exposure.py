@@ -294,7 +294,10 @@ def calculate_composite_score(
             missing.append(key)
 
     if total_weight == 0:
-        return 50.0, provided, missing
+        # No upstream inputs at all: return a floor score rather than a
+        # fake-neutral 50, so a total data failure maps to a 0% ceiling and
+        # CASH_PRIORITY instead of looking like a genuinely neutral day.
+        return 0.0, provided, missing
 
     composite = weighted_sum / total_weight
 
@@ -338,6 +341,10 @@ def determine_recommendation(
     if top_risk_score is not None and top_risk_score < 40:
         return "REDUCE_ONLY"
     if missing_critical >= 2:
+        return "REDUCE_ONLY"
+    if missing_critical >= 1 and composite < 55:
+        # Near the NEW_ENTRY boundary with a critical input missing, the
+        # shrunken weight base makes the composite unreliable; err on caution.
         return "REDUCE_ONLY"
 
     return "NEW_ENTRY_ALLOWED"
@@ -383,6 +390,12 @@ def determine_bias(
                 return "GROWTH"
             if value_flow > growth_flow + 0.2:
                 return "VALUE"
+
+    # Regime-only fallback: broadening/concentration regimes lean growth when
+    # no sector or institutional data is available to refine the call.
+    if sector_data is None and institutional_data is None:
+        if regime_lower in ("broadening", "concentration"):
+            return "GROWTH"
 
     return "NEUTRAL"
 
